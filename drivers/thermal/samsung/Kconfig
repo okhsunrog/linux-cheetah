@@ -29,3 +29,16 @@ config EXYNOS_ACPM_THERMAL
 
 	  Select this if you want to monitor device temperature and enable
 	  thermal mitigation on Samsung Exynos ACPM based devices.
+
+config GS101_ACPM_THERMAL
+	tristate "Google gs101 thermal sensors through ACPM"
+	depends on THERMAL_OF
+	depends on EXYNOS_ACPM_PROTOCOL
+	help
+	  Thermal zones for the gs101 TMU sensors (CPU clusters, GPU, ISP,
+	  TPU), read from the ACPM firmware that owns the TMU. On gs101 the
+	  APM owns the TMU registers, so the temperatures come from ACPM's
+	  TMU channel. The driver only reads; the firmware's own hardware
+	  trips stay as the bootloader left them.
+
+	  Say Y or M here on Google gs101 (Pixel 6) devices.
