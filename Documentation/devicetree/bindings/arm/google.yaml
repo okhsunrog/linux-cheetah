@@ -34,6 +34,7 @@ properties:
           - enum:
               - google,gs201-cheetah
               - google,gs201-felix
+              - google,gs201-lynx
           - const: google,gs201
 
       # Google Tensor G5 AKA lga (laguna) SoC and boards
