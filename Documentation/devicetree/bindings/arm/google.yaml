@@ -41,6 +41,11 @@ properties:
           - enum:
               - google,zuma-husky
           - const: google,zuma
+      - description: Google Tensor G4 (zumapro) boards
+        items:
+          - enum:
+              - google,zumapro-tegu
+          - const: google,zumapro
 
       # Google Tensor G5 AKA lga (laguna) SoC and boards
       - description:
