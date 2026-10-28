@@ -752,7 +752,7 @@
 		power-supplies = <&max77759_pmic>;
 	};
 
-	max77759_pmic: pmic@66 {
+	max77759_pmic: pmic: pmic@66 {
 		compatible = "maxim,max77759";
 		reg = <0x66>;
 
