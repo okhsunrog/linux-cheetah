@@ -8152,6 +8152,7 @@ F:	include/drm/gud.h
 DRM DRIVER FOR GOOGLE TG4C PANELS
 M:	W4HO <87742609+W4HO-ham@users.noreply.github.com>
 S:	Maintained
+F:	Documentation/ABI/testing/sysfs-class-backlight-google-tg4c
 F:	Documentation/devicetree/bindings/display/panel/google,tg4c.yaml
 F:	drivers/gpu/drm/panel/panel-google-tg4c.c
 
