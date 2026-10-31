@@ -31,7 +31,7 @@ config EXYNOS_ACPM_THERMAL
 	  thermal mitigation on Samsung Exynos ACPM based devices.
 
 config GS101_ACPM_THERMAL
-	tristate "Google gs101, Tensor G2 and Tensor G4 thermal sensors through ACPM"
+	tristate "Google gs101, Tensor G2, G3 and G4 thermal sensors through ACPM"
 	depends on THERMAL_OF
 	depends on EXYNOS_ACPM_PROTOCOL
 	help
