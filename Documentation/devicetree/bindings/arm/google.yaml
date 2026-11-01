@@ -23,9 +23,10 @@ properties:
   compatible:
     oneOf:
       # Google Tensor G1 AKA gs101 AKA whitechapel AKA Die ID S5P9845 boards
-      - description: Google Pixel 6 or 6 Pro (Oriole or Raven)
+      - description: Google Pixel 6, 6 Pro or 6a (Oriole, Raven or Bluejay)
         items:
           - enum:
+              - google,gs101-bluejay
               - google,gs101-oriole
               - google,gs101-raven
           - const: google,gs101
