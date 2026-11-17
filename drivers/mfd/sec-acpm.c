@@ -454,12 +454,20 @@ static const struct regmap_config s2mpg12_regmap_config_rtc = {
 	.cache_type = REGCACHE_NONE,
 };
 
+/*
+ * The interrupt registers, and for the power meter driver its controls and
+ * the latched accumulators. The accumulators are only cleared by ASYNC_RD
+ * in CTRL2, never by a read.
+ */
 static const struct regmap_range s2mpg12_meter_registers[] = {
 	regmap_reg_range(S2MPG12_METER_INT1, S2MPG12_METER_INT2M),
+	regmap_reg_range(S2MPG12_METER_CTRL1, S2MPG12_METER_MUXSEL11),
+	regmap_reg_range(S2MPG12_METER_ACC_DATA_CH0_1, S2MPG12_METER_ACC_COUNT_3),
 };
 
 static const struct regmap_range s2mpg12_meter_wr_registers[] = {
 	regmap_reg_range(S2MPG12_METER_INT1M, S2MPG12_METER_INT2M),
+	regmap_reg_range(S2MPG12_METER_CTRL1, S2MPG12_METER_MUXSEL11),
 };
 
 static const struct regmap_access_table s2mpg12_meter_wr_table = {
@@ -476,18 +484,41 @@ static const struct regmap_config s2mpg12_regmap_config_meter = {
 	.name = "meter",
 	.reg_bits = ACPM_ADDR_BITS,
 	.val_bits = 8,
-	.max_register = S2MPG12_METER_INT2M,
+	.max_register = S2MPG12_METER_ACC_COUNT_3,
 	.wr_table = &s2mpg12_meter_wr_table,
 	.rd_table = &s2mpg12_meter_rd_table,
 	.cache_type = REGCACHE_NONE,
 };
 
 /*
- * S2MPG13 (gs201 sub-PMIC): its LDOs, GPIOs and NTC ADC. The common block
- * is read only. In the PM block only the LDO control registers can be
- * written, and in the GPIO block only the per-pin control registers. The
- * interrupt status registers (clear on read) are never read, so nothing here
- * can touch a buck converter or lose an interrupt. No caching.
+ * The meter trim block: only the register with the meter's software reset
+ * bit, so the rest of the factory trim can be neither read nor written.
+ */
+static const struct regmap_range s2mpg12_mt_trim_registers[] = {
+	regmap_reg_range(S2MPG12_MT_TRIM_COMMON, S2MPG12_MT_TRIM_COMMON),
+};
+
+static const struct regmap_access_table s2mpg12_mt_trim_table = {
+	.yes_ranges = s2mpg12_mt_trim_registers,
+	.n_yes_ranges = ARRAY_SIZE(s2mpg12_mt_trim_registers),
+};
+
+static const struct regmap_config s2mpg12_regmap_config_mt_trim = {
+	.name = "mt_trim",
+	.reg_bits = ACPM_ADDR_BITS,
+	.val_bits = 8,
+	.max_register = S2MPG12_MT_TRIM_COMMON,
+	.wr_table = &s2mpg12_mt_trim_table,
+	.rd_table = &s2mpg12_mt_trim_table,
+	.cache_type = REGCACHE_NONE,
+};
+
+/*
+ * S2MPG13 (gs201 sub-PMIC): its LDOs, GPIOs, NTC ADC and power meter. The
+ * common block is read only. In the PM block only the LDO control registers
+ * can be written, and in the GPIO block only the per-pin control registers.
+ * The interrupt status registers (clear on read) are never read, so nothing
+ * here can touch a buck converter or lose an interrupt. No caching.
  */
 static const struct regmap_range s2mpg13_common_registers[] = {
 	regmap_reg_range(S2MPG13_COMMON_VGPIO0, S2MPG13_COMMON_IBIM2),
@@ -568,21 +599,24 @@ static const struct regmap_config s2mpg13_regmap_config_gpio = {
 };
 
 /*
- * The NTC part of the meter block, for the thermistor ADC: CTRL1 (meter
- * enable and NTC sample rate), CTRL3 (channel enables), the per-channel
- * warning and fault thresholds, and the channels' data. INT1-INT4 clear
- * on read and stay unreadable; the power meter's registers in between
+ * The meter block, shared by the power meter and the thermistor ADC:
+ * CTRL1-CTRL7, BUCKEN1-2 and MUXSEL0-11 (CTRL1 holds the meter enables and
+ * both sample rates, CTRL3 the NTC channel enables), the NTC warning and
+ * fault thresholds, the latched power accumulators and their sample count,
+ * and the NTC channels' data. The accumulators are only cleared by
+ * ASYNC_RD in CTRL2, never by a read. INT1-INT4 clear on read and stay
+ * unreadable; the power warning thresholds (BCL) and the LPF coefficients
  * stay out of reach.
  */
 static const struct regmap_range s2mpg13_meter_rd_registers[] = {
-	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_CTRL3),
+	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_MUXSEL11),
 	regmap_reg_range(S2MPG13_METER_NTC_OT_WARN0, S2MPG13_METER_NTC_UT_WARN7),
+	regmap_reg_range(S2MPG13_METER_ACC_DATA_CH0_1, S2MPG13_METER_ACC_COUNT_3),
 	regmap_reg_range(S2MPG13_METER_LPF_DATA_NTC0_1, S2MPG13_METER_LPF_DATA_NTC7_2),
 };
 
 static const struct regmap_range s2mpg13_meter_wr_registers[] = {
-	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_CTRL1),
-	regmap_reg_range(S2MPG13_METER_CTRL3, S2MPG13_METER_CTRL3),
+	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_MUXSEL11),
 	regmap_reg_range(S2MPG13_METER_NTC_OT_WARN0, S2MPG13_METER_NTC_UT_WARN7),
 };
 
@@ -607,8 +641,10 @@ static const struct regmap_config s2mpg13_regmap_config_meter = {
 };
 
 /*
- * Of the MT_TRIM block, only the register Google's driver toggles to
- * restart the NTC engine when the channel enables change.
+ * Of the MT_TRIM block, only the register with the meter's master reset,
+ * which Google's drivers toggle to restart the NTC engine when the channel
+ * enables change and to recover a stuck power meter. The rest of the
+ * factory trim can be neither read nor written.
  */
 static const struct regmap_range s2mpg13_mt_trim_registers[] = {
 	regmap_reg_range(S2MPG13_MT_TRIM_COMMON2, S2MPG13_MT_TRIM_COMMON2),
@@ -1023,6 +1059,7 @@ static const struct sec_pmic_acpm_platform_data s2mpg12_data = {
 	.regmap_cfg_pmic = &s2mpg12_regmap_config_pmic,
 	.regmap_cfg_rtc = &s2mpg12_regmap_config_rtc,
 	.regmap_cfg_meter = &s2mpg12_regmap_config_meter,
+	.regmap_cfg_mt_trim = &s2mpg12_regmap_config_mt_trim,
 };
 
 static const struct sec_pmic_acpm_platform_data s2mpg13_data = {
