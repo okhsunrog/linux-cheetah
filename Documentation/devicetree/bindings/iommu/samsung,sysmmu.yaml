@@ -39,7 +39,11 @@ description: |+
 
 properties:
   compatible:
-    const: samsung,exynos-sysmmu
+    enum:
+      - samsung,exynos-sysmmu
+      # The v8.1 of the Google gs201 multimedia blocks: no described clocks,
+      # and it keeps translating while its master is runtime suspended
+      - google,gs201-sysmmu
 
   reg:
     maxItems: 1
@@ -76,9 +80,18 @@ required:
   - compatible
   - reg
   - interrupts
-  - clocks
-  - clock-names
   - "#iommu-cells"
+
+if:
+  not:
+    properties:
+      compatible:
+        contains:
+          const: google,gs201-sysmmu
+then:
+  required:
+    - clocks
+    - clock-names
 
 additionalProperties: false
 

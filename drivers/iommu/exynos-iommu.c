@@ -118,6 +118,17 @@ static u32 lv2ent_offset(sysmmu_iova_t iova)
 }
 
 #define LV1TABLE_SIZE (NUM_LV1ENTRIES * sizeof(sysmmu_pte_t))
+/*
+ * Google's driver for the SysMMU v8 gives it a first-level table of 65536
+ * entries, one for each value of address bits 35:20. The domain here still
+ * spans 4 GiB, but the table has that size, with the entries above 4 GiB left
+ * zero (a fault), so that a master sending a higher address cannot make the
+ * walker read past the table.
+ */
+#define NUM_LV1ENTRIES_V8 65536
+#define LV1TABLE_SIZE_V8 (NUM_LV1ENTRIES_V8 * sizeof(sysmmu_pte_t))
+/* Size of the first-level table, set with PG_ENT_SHIFT on the first probe */
+static size_t lv1table_size = LV1TABLE_SIZE;
 #define LV2TABLE_SIZE (NUM_LV2ENTRIES * sizeof(sysmmu_pte_t))
 
 #define SPAGES_PER_LPAGE (LPAGE_SIZE / SPAGE_SIZE)
@@ -143,6 +154,14 @@ static u32 lv2ent_offset(sysmmu_iova_t iova)
 #define CTRL_VM_FAULT_MODE_STALL	BIT(3)
 #define CAPA0_CAPA1_EXIST		BIT(11)
 #define CAPA1_VCR_ENABLED		BIT(14)
+#define CAPA1_NO_BLOCK_MODE		BIT(15)
+
+/* v8.x */
+#define CTRL_MMU_ENABLE			BIT(0)
+#define CTRL_INT_ENABLE			BIT(2)
+#define CFG_QOS_OVERRIDE		BIT(11)
+#define REG_V8_TLB_CFG(n)		(0x2000 + (n) * 0x20 + 0x4)
+#define TLB_CFG_BL8_NO_PREFETCH		0x60
 
 /* common registers */
 #define REG_MMU_CTRL		0x000
@@ -190,6 +209,7 @@ static sysmmu_pte_t *page_entry(sysmmu_pte_t *sent, sysmmu_iova_t iova)
 }
 
 struct sysmmu_fault {
+	unsigned int vid;	/* VID of the faulting access (VM capable v7+) */
 	sysmmu_iova_t addr;	/* IOVA address that caused fault */
 	const char *name;	/* human readable fault name */
 	unsigned int type;	/* fault type for report_iommu_fault() */
@@ -306,9 +326,17 @@ struct sysmmu_drvdata {
 
 	/* v7 fields */
 	bool has_vcr;			/* virtual machine control register */
+
+	/* v8 fields */
+	unsigned int num_vids;		/* VIDs given the page table (1 or 8) */
+	bool no_block;			/* no block mode: never block, flush live */
+	bool no_bypass;			/* keep translating while runtime suspended */
 };
 
 #define SYSMMU_REG(data, reg) ((data)->sfrbase + (data)->variant->reg)
+/* The per-VID copies of the VM registers are 0x1000 apart */
+#define SYSMMU_VID_REG(data, reg, vid) (SYSMMU_REG(data, reg) + (vid) * 0x1000)
+#define SYSMMU_MAX_VIDS 8
 
 static int exynos_sysmmu_v1_get_fault_info(struct sysmmu_drvdata *data,
 					   unsigned int itype,
@@ -354,9 +382,16 @@ static int exynos_sysmmu_v7_get_fault_info(struct sysmmu_drvdata *data,
 					   unsigned int itype,
 					   struct sysmmu_fault *fault)
 {
-	u32 info = readl(SYSMMU_REG(data, fault_info));
+	/* With VM support: four interrupt bits and a register pair per VID */
+	unsigned int vid = data->has_vcr ? itype / 4 : 0;
+	u32 info;
 
-	fault->addr = readl(SYSMMU_REG(data, fault_va));
+	if (vid >= SYSMMU_MAX_VIDS)
+		return -ENXIO;
+
+	info = readl(SYSMMU_REG(data, fault_info) + vid * 0x10);
+	fault->vid = vid;
+	fault->addr = readl(SYSMMU_REG(data, fault_va) + vid * 0x10);
 	fault->name = sysmmu_v7_fault_names[itype % 4];
 	fault->type = (info & BIT(20)) ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ;
 
@@ -427,12 +462,19 @@ static struct exynos_iommu_domain *to_exynos_domain(struct iommu_domain *dom)
 
 static void sysmmu_unblock(struct sysmmu_drvdata *data)
 {
+	if (data->no_block)
+		return;
+
 	writel(CTRL_ENABLE, data->sfrbase + REG_MMU_CTRL);
 }
 
 static bool sysmmu_block(struct sysmmu_drvdata *data)
 {
 	int i = 120;
+
+	/* Without a block mode the TLB is invalidated while the MMU runs */
+	if (data->no_block)
+		return true;
 
 	writel(CTRL_BLOCK, data->sfrbase + REG_MMU_CTRL);
 	while ((i > 0) && !(readl(data->sfrbase + REG_MMU_STATUS) & 1))
@@ -448,30 +490,39 @@ static bool sysmmu_block(struct sysmmu_drvdata *data)
 
 static void __sysmmu_tlb_invalidate(struct sysmmu_drvdata *data)
 {
-	writel(0x1, SYSMMU_REG(data, flush_all));
+	unsigned int vid;
+
+	for (vid = 0; vid < data->num_vids; vid++)
+		writel(0x1, SYSMMU_VID_REG(data, flush_all, vid));
 }
 
 static void __sysmmu_tlb_invalidate_entry(struct sysmmu_drvdata *data,
 				sysmmu_iova_t iova, unsigned int num_inv)
 {
-	unsigned int i;
+	unsigned int i, vid;
 
 	if (MMU_MAJ_VER(data->version) < 5 || num_inv == 1) {
 		for (i = 0; i < num_inv; i++) {
-			writel((iova & SPAGE_MASK) | 1,
-			       SYSMMU_REG(data, flush_entry));
+			for (vid = 0; vid < data->num_vids; vid++)
+				writel((iova & SPAGE_MASK) | 1,
+				       SYSMMU_VID_REG(data, flush_entry, vid));
 			iova += SPAGE_SIZE;
 		}
-	} else {
-		writel(iova & SPAGE_MASK, SYSMMU_REG(data, flush_start));
+		return;
+	}
+
+	for (vid = 0; vid < data->num_vids; vid++) {
+		writel(iova & SPAGE_MASK,
+		       SYSMMU_VID_REG(data, flush_start, vid));
 		writel((iova & SPAGE_MASK) + (num_inv - 1) * SPAGE_SIZE,
-		       SYSMMU_REG(data, flush_end));
-		writel(0x1, SYSMMU_REG(data, flush_range));
+		       SYSMMU_VID_REG(data, flush_end, vid));
+		writel(0x1, SYSMMU_VID_REG(data, flush_range, vid));
 	}
 }
 
 static void __sysmmu_set_ptbase(struct sysmmu_drvdata *data, phys_addr_t pgd)
 {
+	unsigned int vid;
 	u32 pt_base;
 
 	if (MMU_MAJ_VER(data->version) < 5)
@@ -479,7 +530,8 @@ static void __sysmmu_set_ptbase(struct sysmmu_drvdata *data, phys_addr_t pgd)
 	else
 		pt_base = pgd >> SPAGE_ORDER;
 
-	writel(pt_base, SYSMMU_REG(data, pt_base));
+	for (vid = 0; vid < data->num_vids; vid++)
+		writel(pt_base, SYSMMU_VID_REG(data, pt_base, vid));
 	__sysmmu_tlb_invalidate(data);
 }
 
@@ -511,6 +563,16 @@ static void __sysmmu_get_vcr(struct sysmmu_drvdata *data)
 	u32 capa1 = readl(data->sfrbase + REG_V7_CAPA1);
 
 	data->has_vcr = capa1 & CAPA1_VCR_ENABLED;
+	if (MMU_MAJ_VER(data->version) >= 8) {
+		data->no_block = capa1 & CAPA1_NO_BLOCK_MODE;
+		/*
+		 * Nothing in the kernel chooses the VID a master's accesses
+		 * carry, and an untranslated VID is a way around the page
+		 * table. Give the same table to all of them.
+		 */
+		if (data->has_vcr)
+			data->num_vids = SYSMMU_MAX_VIDS;
+	}
 }
 
 static void __sysmmu_get_version(struct sysmmu_drvdata *data)
@@ -519,6 +581,7 @@ static void __sysmmu_get_version(struct sysmmu_drvdata *data)
 
 	__sysmmu_enable_clocks(data);
 
+	data->num_vids = 1;
 	ver = readl(data->sfrbase + REG_MMU_VERSION);
 
 	/* controllers on some SoCs don't report proper version */
@@ -551,10 +614,11 @@ static void show_fault_information(struct sysmmu_drvdata *data,
 {
 	sysmmu_pte_t *ent;
 
-	dev_err(data->sysmmu, "%s: [%s] %s FAULT occurred at %#x\n",
-		dev_name(data->master),
-		fault->type == IOMMU_FAULT_READ ? "READ" : "WRITE",
-		fault->name, fault->addr);
+	dev_err_ratelimited(data->sysmmu,
+			    "%s: [%s] %s FAULT occurred at %#x (VID %u)\n",
+			    dev_name(data->master),
+			    fault->type == IOMMU_FAULT_READ ? "READ" : "WRITE",
+			    fault->name, fault->addr, fault->vid);
 	dev_dbg(data->sysmmu, "Page table base: %pa\n", &data->pgtable);
 	ent = section_entry(phys_to_virt(data->pgtable), fault->addr);
 	dev_dbg(data->sysmmu, "\tLv1 entry: %#x\n", *ent);
@@ -568,7 +632,7 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
 {
 	struct sysmmu_drvdata *data = dev_id;
 	unsigned int itype;
-	struct sysmmu_fault fault;
+	struct sysmmu_fault fault = {};
 	int ret = -ENOSYS;
 
 	WARN_ON(!data->active);
@@ -588,7 +652,12 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
 		ret = report_iommu_fault(&data->domain->domain, data->master,
 					 fault.addr, fault.type);
 	}
-	if (ret)
+	/*
+	 * A v8 System MMU answers the faulting access with an error instead of
+	 * stalling it, so the master sees a bus error and the kernel goes on:
+	 * the device behind it may run firmware that is not trusted.
+	 */
+	if (ret && !data->no_block)
 		panic("Unrecoverable System MMU Fault!");
 
 out:
@@ -609,8 +678,24 @@ static void __sysmmu_disable(struct sysmmu_drvdata *data)
 	clk_enable(data->clk_master);
 
 	spin_lock_irqsave(&data->lock, flags);
-	writel(CTRL_DISABLE, data->sfrbase + REG_MMU_CTRL);
-	writel(0, data->sfrbase + REG_MMU_CFG);
+	if (MMU_MAJ_VER(data->version) >= 8) {
+		u32 ctrl = readl(data->sfrbase + REG_MMU_CTRL);
+		unsigned int vid;
+
+		for (vid = 0; vid < data->num_vids; vid++) {
+			void __iomem *reg = data->sfrbase + REG_V7_CTRL_VM +
+					    vid * 0x1000;
+
+			writel(readl(reg) & ~CTRL_VM_ENABLE, reg);
+		}
+		__sysmmu_tlb_invalidate(data);
+		for (vid = 0; vid < data->num_vids; vid++)
+			writel(0, SYSMMU_VID_REG(data, pt_base, vid));
+		writel(ctrl & ~CTRL_MMU_ENABLE, data->sfrbase + REG_MMU_CTRL);
+	} else {
+		writel(CTRL_DISABLE, data->sfrbase + REG_MMU_CTRL);
+		writel(0, data->sfrbase + REG_MMU_CFG);
+	}
 	data->active = false;
 	spin_unlock_irqrestore(&data->lock, flags);
 
@@ -620,6 +705,20 @@ static void __sysmmu_disable(struct sysmmu_drvdata *data)
 static void __sysmmu_init_config(struct sysmmu_drvdata *data)
 {
 	unsigned int cfg;
+
+	if (MMU_MAJ_VER(data->version) >= 8) {
+		/*
+		 * As Google's driver for this version: only the QoS field of
+		 * the global configuration is the driver's, and the default
+		 * TLB reads in bursts of 8 without prefetch.
+		 */
+		cfg = readl(data->sfrbase + REG_MMU_CFG) & ~CFG_QOS(15);
+		cfg |= CFG_QOS_OVERRIDE | CFG_QOS(15);
+		writel(TLB_CFG_BL8_NO_PREFETCH,
+		       data->sfrbase + REG_V8_TLB_CFG(0));
+		writel(cfg, data->sfrbase + REG_MMU_CFG);
+		return;
+	}
 
 	if (data->version <= MAKE_MMU_VER(3, 1))
 		cfg = CFG_LRU | CFG_QOS(15);
@@ -635,14 +734,24 @@ static void __sysmmu_init_config(struct sysmmu_drvdata *data)
 
 static void __sysmmu_enable_vid(struct sysmmu_drvdata *data)
 {
+	unsigned int vid;
 	u32 ctrl;
 
 	if (MMU_MAJ_VER(data->version) < 7 || !data->has_vcr)
 		return;
 
-	ctrl = readl(data->sfrbase + REG_V7_CTRL_VM);
-	ctrl |= CTRL_VM_ENABLE | CTRL_VM_FAULT_MODE_STALL;
-	writel(ctrl, data->sfrbase + REG_V7_CTRL_VM);
+	for (vid = 0; vid < data->num_vids; vid++) {
+		void __iomem *reg = data->sfrbase + REG_V7_CTRL_VM +
+				    vid * 0x1000;
+
+		ctrl = readl(reg);
+		if (data->no_block)
+			ctrl = (ctrl & ~CTRL_VM_FAULT_MODE_STALL) |
+			       CTRL_VM_ENABLE;
+		else
+			ctrl |= CTRL_VM_ENABLE | CTRL_VM_FAULT_MODE_STALL;
+		writel(ctrl, reg);
+	}
 }
 
 static void __sysmmu_enable(struct sysmmu_drvdata *data)
@@ -652,11 +761,22 @@ static void __sysmmu_enable(struct sysmmu_drvdata *data)
 	__sysmmu_enable_clocks(data);
 
 	spin_lock_irqsave(&data->lock, flags);
-	writel(CTRL_BLOCK, data->sfrbase + REG_MMU_CTRL);
-	__sysmmu_init_config(data);
-	__sysmmu_set_ptbase(data, data->pgtable);
-	__sysmmu_enable_vid(data);
-	writel(CTRL_ENABLE, data->sfrbase + REG_MMU_CTRL);
+	if (data->no_block) {
+		/* The other bits of the control register are not the driver's */
+		u32 ctrl = readl(data->sfrbase + REG_MMU_CTRL);
+
+		__sysmmu_init_config(data);
+		__sysmmu_set_ptbase(data, data->pgtable);
+		__sysmmu_enable_vid(data);
+		writel(ctrl | CTRL_MMU_ENABLE | CTRL_INT_ENABLE,
+		       data->sfrbase + REG_MMU_CTRL);
+	} else {
+		writel(CTRL_BLOCK, data->sfrbase + REG_MMU_CTRL);
+		__sysmmu_init_config(data);
+		__sysmmu_set_ptbase(data, data->pgtable);
+		__sysmmu_enable_vid(data);
+		writel(CTRL_ENABLE, data->sfrbase + REG_MMU_CTRL);
+	}
 	data->active = true;
 	spin_unlock_irqrestore(&data->lock, flags);
 
@@ -763,7 +883,13 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 	if (IS_ERR(data->pclk))
 		return PTR_ERR(data->pclk);
 
-	if (!data->clk && (!data->aclk || !data->pclk)) {
+	/*
+	 * The gs201 clock controllers of the multimedia blocks are not
+	 * described; their bus clocks gate themselves and need no driver.
+	 */
+	data->no_bypass = of_device_is_compatible(dev->of_node,
+						  "google,gs201-sysmmu");
+	if (!data->no_bypass && !data->clk && (!data->aclk || !data->pclk)) {
 		dev_err(dev, "Failed to get device clock(s)!\n");
 		return -ENOSYS;
 	}
@@ -794,7 +920,13 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 			LV1_PROT = SYSMMU_V5_LV1_PROT;
 			LV2_PROT = SYSMMU_V5_LV2_PROT;
 		}
+		if (MMU_MAJ_VER(data->version) >= 8)
+			lv1table_size = LV1TABLE_SIZE_V8;
 	}
+
+	dev_info(dev, "System MMU v%u.%u%s%s\n", MMU_MAJ_VER(data->version),
+		 MMU_MIN_VER(data->version), data->has_vcr ? ", VM" : "",
+		 data->no_block ? ", no block mode" : "");
 
 	if (MMU_MAJ_VER(data->version) >= 5) {
 		ret = dma_set_mask(dev, DMA_BIT_MASK(36));
@@ -833,7 +965,11 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 		struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
 
 		mutex_lock(&owner->rpm_lock);
-		if (data->domain) {
+		/*
+		 * Disabling means bypass. Where the block keeps its power while
+		 * the master is idle, the master must not get that: stay on.
+		 */
+		if (data->domain && !data->no_bypass) {
 			dev_dbg(data->sysmmu, "saving state\n");
 			__sysmmu_disable(data);
 		}
@@ -868,6 +1004,7 @@ static const struct dev_pm_ops sysmmu_pm_ops = {
 
 static const struct of_device_id sysmmu_of_match[] = {
 	{ .compatible	= "samsung,exynos-sysmmu", },
+	{ .compatible	= "google,gs201-sysmmu", },
 	{ },
 };
 
@@ -903,7 +1040,7 @@ static struct iommu_domain *exynos_iommu_domain_alloc_paging(struct device *dev)
 	if (!domain)
 		return NULL;
 
-	domain->pgtable = iommu_alloc_pages_sz(GFP_KERNEL, SZ_16K);
+	domain->pgtable = iommu_alloc_pages_sz(GFP_KERNEL, lv1table_size);
 	if (!domain->pgtable)
 		goto err_pgtable;
 
@@ -915,7 +1052,7 @@ static struct iommu_domain *exynos_iommu_domain_alloc_paging(struct device *dev)
 	for (i = 0; i < NUM_LV1ENTRIES; i++)
 		domain->pgtable[i] = ZERO_LV2LINK;
 
-	handle = dma_map_single(dma_dev, domain->pgtable, LV1TABLE_SIZE,
+	handle = dma_map_single(dma_dev, domain->pgtable, lv1table_size,
 				DMA_TO_DEVICE);
 	/* For mapping page table entries we rely on dma == phys */
 	BUG_ON(handle != virt_to_phys(domain->pgtable));
@@ -929,7 +1066,7 @@ static struct iommu_domain *exynos_iommu_domain_alloc_paging(struct device *dev)
 	domain->domain.pgsize_bitmap = SECT_SIZE | LPAGE_SIZE | SPAGE_SIZE;
 
 	domain->domain.geometry.aperture_start = 0;
-	domain->domain.geometry.aperture_end   = ~0UL;
+	domain->domain.geometry.aperture_end   = DMA_BIT_MASK(32);
 	domain->domain.geometry.force_aperture = true;
 
 	return &domain->domain;
@@ -965,7 +1102,7 @@ static void exynos_iommu_domain_free(struct iommu_domain *iommu_domain)
 
 	spin_unlock_irqrestore(&domain->lock, flags);
 
-	dma_unmap_single(dma_dev, virt_to_phys(domain->pgtable), LV1TABLE_SIZE,
+	dma_unmap_single(dma_dev, virt_to_phys(domain->pgtable), lv1table_size,
 			 DMA_TO_DEVICE);
 
 	for (i = 0; i < NUM_LV1ENTRIES; i++)
