@@ -54,6 +54,18 @@ module_param(allow_lhbm, bool, 0644);
 MODULE_PARM_DESC(allow_lhbm,
 		 "Allow local high brightness mode for the fingerprint sensor");
 
+/*
+ * Unprepare puts the panel to sleep (display off, sleep in) but keeps its
+ * supplies on and does not hold it in reset, as Android does on a normal
+ * screen blank. Removing the supplies flashes a band of garbage at the bottom
+ * of the panel for a few frames. The next prepare skips the power-up and the
+ * reset and sends the init sequence again (it starts with sleep out).
+ */
+static bool soft_sleep = true;
+module_param(soft_sleep, bool, 0644);
+MODULE_PARM_DESC(soft_sleep,
+		 "Sleep the panel on unprepare without removing its supplies or resetting it (default: on)");
+
 struct s6e3hc4 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -73,6 +85,8 @@ struct s6e3hc4 {
 	bool display_off;
 	bool pixel_off;
 	bool lhbm;
+	/* asleep with its supplies on and out of reset (soft_sleep) */
+	bool soft_asleep;
 };
 
 static const struct regulator_bulk_data s6e3hc4_supplies[] = {
@@ -272,6 +286,8 @@ static void s6e3hc4_display_on(struct mipi_dsi_multi_context *ctx)
 static void s6e3hc4_display_off(struct mipi_dsi_multi_context *ctx)
 {
 	mipi_dsi_dcs_set_display_off_multi(ctx);
+	/* let the panel finish the frame it is showing before the supply changes */
+	mipi_dsi_msleep(ctx, 20);
 	s6e3hc4_unlock_lvl2(ctx);
 	s6e3hc4_sync_begin(ctx);
 	/* VREG 4.5 V */
@@ -291,13 +307,18 @@ static int s6e3hc4_prepare(struct drm_panel *panel)
 	int ret;
 
 	guard(mutex)(&ctx->lock);
-	ret = regulator_bulk_enable(ARRAY_SIZE(s6e3hc4_supplies), ctx->supplies);
-	if (ret < 0)
-		return ret;
-	/* the vendor driver waits 5 ms between VDDI and VDDD/VCI */
-	usleep_range(5000, 6000);
+	if (ctx->soft_asleep) {
+		/* supplies still on and out of reset: wake it with the init sequence */
+		ctx->soft_asleep = false;
+	} else {
+		ret = regulator_bulk_enable(ARRAY_SIZE(s6e3hc4_supplies), ctx->supplies);
+		if (ret < 0)
+			return ret;
+		/* the vendor driver waits 5 ms between VDDI and VDDD/VCI */
+		usleep_range(5000, 6000);
 
-	s6e3hc4_reset(ctx);
+		s6e3hc4_reset(ctx);
+	}
 
 	s6e3hc4_dsc(&dsi_ctx);
 	s6e3hc4_init(&dsi_ctx);
@@ -362,8 +383,12 @@ static int s6e3hc4_unprepare(struct drm_panel *panel)
 	mipi_dsi_dcs_nop_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 100);
 
-	/* the panel loses its registers: only prepare() brings it back */
+	/* only prepare() brings it back */
 	ctx->prepared = false;
+	if (READ_ONCE(soft_sleep) && !dsi_ctx.accum_err) {
+		ctx->soft_asleep = true;
+		return 0;
+	}
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(s6e3hc4_supplies), ctx->supplies);
 
