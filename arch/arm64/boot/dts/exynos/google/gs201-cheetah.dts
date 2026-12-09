@@ -592,7 +592,7 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
-	usb-typec@25 {
+	max77759_tcpc: usb-typec@25 {
 		compatible = "maxim,max77759-tcpci", "maxim,max33359";
 		reg = <0x25>;
 		interrupts-extended = <&gpa9 7 IRQ_TYPE_LEVEL_LOW>;
@@ -686,7 +686,28 @@
 		>;
 	};
 
-	pmic@66 {
+	/*
+	 * The 2:1 direct charger between VBUS and the battery, for a USB PD
+	 * PPS source. Limits are stock's (pca9468,input-current-limit and
+	 * -input-itopoff). Its interrupt (gpa9-0) is not used.
+	 *
+	 * The chip's EN pin is on GPIO1 of the main PMIC (S2MPG12), which
+	 * stock drives high (google,dc-en) and which is low here, where
+	 * nothing drives it: with the pin configured active-high the chip
+	 * stays in standby. So the pin is configured active-low instead,
+	 * and the driver starts and stops the chip by register.
+	 */
+	charger@57 {
+		compatible = "nxp,pca9468";
+		reg = <0x57>;
+		nxp,enable-active-low;
+		nxp,usb-pd-source = <&max77759_tcpc>;
+		nxp,main-charger = <&max77759_pmic>;
+		nxp,input-current-limit-microamp = <2500000>;
+		nxp,input-topoff-microamp = <500000>;
+	};
+
+	max77759_pmic: pmic@66 {
 		compatible = "maxim,max77759";
 		reg = <0x66>;
 		interrupts-extended = <&gpa9 4 IRQ_TYPE_LEVEL_LOW>;
