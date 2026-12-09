@@ -173,6 +173,17 @@
 		ranges;
 
 		/*
+		 * Bus addresses, not memory: the MFC's System MMUs translate,
+		 * and its firmware rejects buffers below its own base, so the
+		 * driver maps the firmware at the end of this range (at
+		 * 0x10000000, as stock does) and the DMA API allocates every
+		 * other buffer above it.
+		 */
+		mfc_iova: mfc-firmware-iova {
+			iommu-addresses = <&mfc 0x0 0x14000000>;
+		};
+
+		/*
 		 * All of the Wi-Fi chip's DMA buffers come from this pool. It
 		 * keeps driver bugs and stray pointers away from the rest of
 		 * RAM; it does not stop the chip's own firmware from reaching
@@ -1541,4 +1552,22 @@
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
 	};
+};
+
+/*
+ * Hardware video behind its two System MMUs: the MFC, which runs Google's
+ * closed firmware on the video it is given, reaches the buffers the kernel
+ * maps for it and nothing else.
+ */
+&mfc {
+	memory-region = <&mfc_iova>;
+	status = "okay";
+};
+
+&sysmmu_mfc0 {
+	status = "okay";
+};
+
+&sysmmu_mfc1 {
+	status = "okay";
 };
