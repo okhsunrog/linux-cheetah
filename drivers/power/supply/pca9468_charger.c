@@ -125,6 +125,12 @@
 #define PCA9468_VFLOAT_MAX_UV		4450000
 #define PCA9468_VFLOAT_EOC_OFFSET_UV	25000
 #define PCA9468_ENABLE_RETRIES		3
+#define PCA9468_START_TRIES		3
+/*
+ * A source that has just attached is still busy (cable discovery): a PPS
+ * request then can go unanswered, which ends in a hard reset.
+ */
+#define PCA9468_SRC_SETTLE_MS		3000
 #define PCA9468_VIN_UV_RETRIES		5
 
 #define PCA9468_PDMSG_WAIT_MS		250
@@ -209,6 +215,8 @@ struct pca9468_charger {
 	bool cc_at_limit;		/* cc: nothing left to raise */
 	unsigned int retries;
 	unsigned int vin_uv_count;
+	unsigned int start_tries;	/* starts that did not get to PPS */
+	unsigned long src_since;	/* jiffies when the source appeared, or 0 */
 };
 
 static const struct regmap_range pca9468_readable_ranges[] = {
@@ -641,6 +649,9 @@ static int pca9468_try_start(struct pca9468_charger *pca)
 	online = pca9468_src_online(pca);
 	if (online < PCA9468_SRC_ONLINE_FIXED)
 		return -EAGAIN;
+	if (time_before(jiffies, pca->src_since +
+			msecs_to_jiffies(PCA9468_SRC_SETTLE_MS)))
+		return -EAGAIN;
 	ret = pca9468_psy_get(pca->src, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
 	if (ret || (usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS &&
 		    usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS))
@@ -665,10 +676,16 @@ static int pca9468_try_start(struct pca9468_charger *pca)
 	/* PPS at the present voltage and current first */
 	ret = pca9468_psy_set(pca->src, POWER_SUPPLY_PROP_ONLINE,
 			      PCA9468_SRC_ONLINE_PPS);
-	if (ret) {
-		dev_info(pca->dev, "the source did not enter PPS: %d\n", ret);
+	if (ret || pca9468_src_online(pca) != PCA9468_SRC_ONLINE_PPS) {
+		/* Not ready, or the request ended in a reset: a few tries */
+		dev_info(pca->dev, "the source did not enter PPS (%d), try %u\n",
+			 ret, pca->start_tries + 1);
+		if (++pca->start_tries >= PCA9468_START_TRIES)
+			pca->failed = true;
+		pca->src_since = jiffies;
 		return -EAGAIN;
 	}
+	pca->start_tries = 0;
 	pca->last_request = jiffies;
 
 	/* The range of the PPS supply the port policy chose */
@@ -1135,13 +1152,19 @@ static void pca9468_work(struct work_struct *work)
 		if (pca9468_src_online(pca) < PCA9468_SRC_ONLINE_FIXED) {
 			pca->failed = false;
 			pca->finished = false;
+			pca->start_tries = 0;
+			pca->src_since = 0;
 			if (pca->main_off)
 				pca9468_stop(pca, "the source is gone");
 			return;
 		}
+		if (!pca->src_since)
+			pca->src_since = jiffies ?: 1;
 		ret = pca9468_try_start(pca);
 		if (ret < 0)
-			ret = PCA9468_IDLE_POLL_MS;
+			ret = time_before(jiffies, pca->src_since +
+				msecs_to_jiffies(PCA9468_SRC_SETTLE_MS)) ?
+				PCA9468_SRC_SETTLE_MS : PCA9468_IDLE_POLL_MS;
 		break;
 	case PCA9468_PRESET:
 		ret = pca9468_preset(pca);
