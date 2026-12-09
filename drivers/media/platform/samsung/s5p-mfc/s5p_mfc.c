@@ -19,6 +19,7 @@
 #include <linux/workqueue.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/iommu.h>
 #include <linux/of_reserved_mem.h>
 #include <media/videobuf2-v4l2.h>
 #include "s5p_mfc_common.h"
@@ -1248,13 +1249,92 @@ static void s5p_mfc_unconfigure_2port_memory(struct s5p_mfc_dev *mfc_dev)
 	vb2_dma_contig_clear_max_seg_size(mfc_dev->mem_dev[BANK_R_CTX]);
 }
 
+/*
+ * Behind an IOMMU the DMA API hands out bus addresses from the top of the
+ * address space down, so the region allocated first, the one with the
+ * firmware, would be above every buffer allocated later, and the MFC v15
+ * firmware rejects buffers below its own base. Map the region a second time
+ * at the end of an address range the device tree reserves for it ("iommu-
+ * addresses" in the device's memory-region, as Google's kernel does with
+ * samsung,iommu-reserved-map): the DMA API stays out of that range, so all
+ * of its buffers are above the firmware.
+ */
+static int s5p_mfc_map_below_dma_api(struct s5p_mfc_dev *mfc_dev)
+{
+	struct device *dev = &mfc_dev->plat_dev->dev;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct iommu_resv_region *region;
+	dma_addr_t base = 0;
+	struct sg_table sgt;
+	LIST_HEAD(resv);
+	ssize_t mapped;
+	int ret;
+
+	if (!domain)
+		return -ENODEV;
+
+	iommu_get_resv_regions(dev, &resv);
+	list_for_each_entry(region, &resv, list) {
+		if (region->type != IOMMU_RESV_RESERVED ||
+		    region->length < mfc_dev->mem_size)
+			continue;
+		base = round_down(region->start + region->length -
+				  mfc_dev->mem_size,
+				  1 << MFC_BASE_ALIGN_ORDER);
+		if (base && base >= region->start)
+			break;
+		base = 0;
+	}
+	iommu_put_resv_regions(dev, &resv);
+	if (!base) {
+		dev_err(dev, "no reserved bus address range of %zu MiB for the firmware (iommu-addresses)\n",
+			mfc_dev->mem_size / SZ_1M);
+		return -ENODEV;
+	}
+
+	ret = dma_get_sgtable(dev, &sgt, mfc_dev->mem_virt, mfc_dev->mem_dma,
+			      mfc_dev->mem_size);
+	if (ret)
+		return ret;
+
+	mapped = iommu_map_sg(domain, base, sgt.sgl, sgt.orig_nents,
+			      IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	sg_free_table(&sgt);
+	if (mapped < 0)
+		return mapped;
+	if (mapped != mfc_dev->mem_size) {
+		iommu_unmap(domain, base, mapped);
+		return -ENOMEM;
+	}
+
+	mfc_dev->mem_base = base;
+	mfc_dev->mem_fixed = true;
+
+	return 0;
+}
+
+static void s5p_mfc_free_common_memory(struct s5p_mfc_dev *mfc_dev)
+{
+	struct device *dev = &mfc_dev->plat_dev->dev;
+
+	if (mfc_dev->mem_fixed) {
+		iommu_unmap(iommu_get_domain_for_dev(dev), mfc_dev->mem_base,
+			    mfc_dev->mem_size);
+		mfc_dev->mem_fixed = false;
+	}
+	dma_free_coherent(dev, mfc_dev->mem_size, mfc_dev->mem_virt,
+			  mfc_dev->mem_dma);
+	bitmap_free(mfc_dev->mem_bitmap);
+}
+
 static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 {
 	struct device *dev = &mfc_dev->plat_dev->dev;
+	bool iommu = exynos_is_iommu_available(dev);
 	unsigned long mem_size = SZ_4M;
 	int ret;
 
-	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
+	if (IS_ENABLED(CONFIG_DMA_CMA) || iommu)
 		mem_size = SZ_8M;
 
 	if (IS_MFCV15(mfc_dev)) {
@@ -1263,15 +1343,19 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 		 * registers and rejects buffers below its own base, so all of
 		 * the private buffers (codec buffers included) live in this
 		 * region, after the firmware. An optional "memory-region"
-		 * also serves the vb2 buffers from the same pool.
+		 * also serves the vb2 buffers from the same pool. Behind an
+		 * IOMMU the memory-region reserves bus addresses instead,
+		 * see s5p_mfc_map_below_dma_api().
 		 */
 		mem_size = MFC_MEM_SIZE_V15;
 		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 		if (ret)
 			return ret;
-		ret = of_reserved_mem_device_init(dev);
-		if (ret && ret != -ENODEV)
-			return ret;
+		if (!iommu) {
+			ret = of_reserved_mem_device_init(dev);
+			if (ret && ret != -ENODEV)
+				return ret;
+		}
 	}
 
 	if (mfc_mem_size)
@@ -1285,13 +1369,21 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 					       &mfc_dev->mem_base, GFP_KERNEL);
 	if (!mfc_dev->mem_virt) {
 		bitmap_free(mfc_dev->mem_bitmap);
-		if (IS_MFCV15(mfc_dev))
+		if (IS_MFCV15(mfc_dev) && !iommu)
 			of_reserved_mem_device_release(dev);
 		dev_err(dev, "failed to preallocate %ld MiB for the firmware and context buffers\n",
 			(mem_size / SZ_1M));
 		return -ENOMEM;
 	}
 	mfc_dev->mem_size = mem_size;
+	mfc_dev->mem_dma = mfc_dev->mem_base;
+	if (IS_MFCV15(mfc_dev) && iommu) {
+		ret = s5p_mfc_map_below_dma_api(mfc_dev);
+		if (ret) {
+			s5p_mfc_free_common_memory(mfc_dev);
+			return ret;
+		}
+	}
 	mfc_dev->dma_base[BANK_L_CTX] = mfc_dev->mem_base;
 	mfc_dev->dma_base[BANK_R_CTX] = mfc_dev->mem_base;
 
@@ -1313,8 +1405,9 @@ static int s5p_mfc_configure_common_memory(struct s5p_mfc_dev *mfc_dev)
 	mfc_dev->mem_dev[BANK_L_CTX] = mfc_dev->mem_dev[BANK_R_CTX] = dev;
 	vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 
-	dev_info(dev, "preallocated %ld MiB buffer for the firmware and context buffers\n",
-		 (mem_size / SZ_1M));
+	dev_info(dev, "preallocated %ld MiB buffer for the firmware and context buffers at %pad%s\n",
+		 (mem_size / SZ_1M), &mfc_dev->mem_base,
+		 iommu ? " (IOMMU)" : "");
 
 	return 0;
 }
@@ -1323,11 +1416,9 @@ static void s5p_mfc_unconfigure_common_memory(struct s5p_mfc_dev *mfc_dev)
 {
 	struct device *dev = &mfc_dev->plat_dev->dev;
 
-	dma_free_coherent(dev, mfc_dev->mem_size, mfc_dev->mem_virt,
-			  mfc_dev->mem_base);
-	bitmap_free(mfc_dev->mem_bitmap);
+	s5p_mfc_free_common_memory(mfc_dev);
 	vb2_dma_contig_clear_max_seg_size(dev);
-	if (IS_MFCV15(mfc_dev))
+	if (IS_MFCV15(mfc_dev) && !exynos_is_iommu_available(dev))
 		of_reserved_mem_device_release(dev);
 }
 

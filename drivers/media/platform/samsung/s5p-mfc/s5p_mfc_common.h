@@ -334,6 +334,8 @@ struct s5p_mfc_dev {
 	struct s5p_mfc_priv_buf fw_buf;
 	size_t mem_size;
 	dma_addr_t mem_base;
+	dma_addr_t mem_dma;	/* mem_virt's DMA API handle */
+	bool mem_fixed;		/* mem_base is our own IOMMU mapping */
 	unsigned long *mem_bitmap;
 	void *mem_virt;
 	dma_addr_t dma_base[BANK_CTX_NUM];
