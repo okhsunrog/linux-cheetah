@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/nxp,pca9468.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: NXP PCA9468 2:1 switched-capacitor direct charger
+
+maintainers:
+  - okhsunrog <me@okhsunrog.dev>
+
+description:
+  The PCA9468 halves the voltage of a USB PD programmable power supply (PPS)
+  into the battery, beside a main charger that covers everything outside the
+  direct charging range. The driver steers the source through the power
+  supply of the USB Type-C port manager.
+
+properties:
+  compatible:
+    const: nxp,pca9468
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  nxp,usb-pd-source:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The USB Type-C port controller whose port manager registers the power
+      supply of the USB PD source.
+
+  nxp,main-charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The device of the main charger. Its power supply reports the charge
+      current and float voltage the battery may take now and is put in
+      force-discharge while the PCA9468 charges.
+
+  nxp,input-current-limit-microamp:
+    default: 2500000
+    maximum: 5000000
+    description: The highest input current, half the battery's charge current.
+
+  nxp,input-topoff-microamp:
+    default: 500000
+    description:
+      Input current below which, at the float voltage, the main charger takes
+      over again.
+
+  nxp,enable-active-low:
+    type: boolean
+    description:
+      The EN pin is held low on the board: configure it as active-low, so that
+      the chip is started and stopped by register alone.
+
+required:
+  - compatible
+  - reg
+  - nxp,usb-pd-source
+  - nxp,main-charger
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charger@57 {
+            compatible = "nxp,pca9468";
+            reg = <0x57>;
+            nxp,usb-pd-source = <&tcpc>;
+            nxp,main-charger = <&pmic>;
+            nxp,input-current-limit-microamp = <2500000>;
+        };
+    };
