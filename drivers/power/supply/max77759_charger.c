@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/cpufreq.h>
 #include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -18,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
@@ -82,6 +84,8 @@ static const u8 guard_cc_pct[GUARD_NBANDS][GUARD_NTIERS] = {
 	S(CHGIN),			\
 	S(CHG),				\
 	S(INLIM),			\
+	S(SYS_UVLO1),			\
+	S(SYS_UVLO2),			\
 	S(BAT_OILO),			\
 	S(CHG_STA_CC),			\
 	S(CHG_STA_CV),			\
@@ -132,6 +136,7 @@ struct max77759_charger {
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
 	bool inhibit;	/* charge suspended by the temperature guard */
+	bool bypass;	/* another charger feeds the battery: buck and charger off */
 
 	/* Temperature guard */
 	struct delayed_work guard_work;
@@ -142,6 +147,14 @@ struct max77759_charger {
 	u32 fv_max_mv;		/* limits from the battery description */
 	u32 cc_max_ua;
 	u32 design_uah;
+	/* What the guard lets the battery take now, for a direct charger */
+	u32 guard_cc_ua;	/* 0: nothing (inhibited, or no guard) */
+	u32 guard_fv_mv;
+
+	/* Battery droop: the CPUs lose their boost frequencies for a while */
+	struct freq_qos_request *droop_reqs;	/* one per possible CPU */
+	struct delayed_work droop_work;
+	struct mutex droop_lock;	/* droop_reqs */
 };
 
 static inline int unlock_prot_regs(struct max77759_charger *chg, bool unlock)
@@ -184,7 +197,7 @@ static int get_online(struct max77759_charger *chg)
 	guard(mutex)(&chg->lock);
 
 	return (val & MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS) &&
-		(chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON);
+		(chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON) && !chg->bypass;
 }
 
 static int get_status(struct max77759_charger *chg)
@@ -429,6 +442,9 @@ static const enum power_supply_property max77759_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static int max77759_charger_get_property(struct power_supply *psy,
@@ -463,6 +479,23 @@ static int max77759_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = get_input_current_limit(chg);
 		break;
+	/*
+	 * Not this charger's own settings (the _MAX properties): the current
+	 * and float voltage the temperature guard allows the battery now,
+	 * which a direct charger beside this one follows. 0 uA: none.
+	 */
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		ret = READ_ONCE(chg->guard_cc_ua);
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		ret = READ_ONCE(chg->guard_fv_mv) * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		scoped_guard(mutex, &chg->lock)
+			ret = chg->bypass ?
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE :
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -471,19 +504,78 @@ static int max77759_charger_get_property(struct power_supply *psy,
 	return ret < 0 ? ret : 0;
 }
 
+static int charger_write_mode(struct max77759_charger *chg,
+			      enum max77759_chgr_mode mode);
+
+/*
+ * Force discharge: buck and charger off although the input is there, so the
+ * system runs from the battery. A direct charger (the PCA9468 on the Pixel 7
+ * Pro) asks for this while it feeds the battery from the same input, as
+ * Google's charging policy does (mode 0x0, "USB_DC").
+ */
+static int max77759_charger_set_property(struct power_supply *psy,
+					 enum power_supply_property psp,
+					 const union power_supply_propval *pval)
+{
+	struct max77759_charger *chg = power_supply_get_drvdata(psy);
+	bool bypass;
+	int ret = 0;
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+
+	switch (pval->intval) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		bypass = false;
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
+		bypass = true;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	guard(mutex)(&chg->lock);
+
+	if (chg->bypass == bypass)
+		return 0;
+	chg->bypass = bypass;
+	if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+		ret = charger_write_mode(chg, chg->mode);
+	dev_info(chg->dev, "buck and charger %s\n",
+		 bypass ? "off for a direct charger" : "back on");
+
+	return ret;
+}
+
+static int max77759_charger_property_is_writeable(struct power_supply *psy,
+						  enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
+
 static const struct power_supply_desc max77759_charger_desc = {
 	.name = "max77759-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = max77759_charger_props,
 	.num_properties = ARRAY_SIZE(max77759_charger_props),
 	.get_property = max77759_charger_get_property,
+	.set_property = max77759_charger_set_property,
+	.property_is_writeable = max77759_charger_property_is_writeable,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
 };
 
-/* The mode the hardware gets: buck only while the guard inhibits charging */
+/*
+ * The mode the hardware gets: buck only while the guard inhibits charging,
+ * nothing while a direct charger has the input
+ */
 static int charger_write_mode(struct max77759_charger *chg,
 			      enum max77759_chgr_mode mode)
 {
-	if (mode == MAX77759_CHGR_MODE_CHG_BUCK_ON && chg->inhibit)
+	if (mode == MAX77759_CHGR_MODE_CHG_BUCK_ON && chg->bypass)
+		mode = MAX77759_CHGR_MODE_OFF;
+	else if (mode == MAX77759_CHGR_MODE_CHG_BUCK_ON && chg->inhibit)
 		mode = MAX77759_CHGR_MODE_BUCK_ON;
 
 	return regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00,
@@ -563,15 +655,118 @@ static irqreturn_t irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t bat_oilo_irq_handler(int irq, void *data)
+/*
+ * Battery droop. The charger flags a battery current over its BAT_OILO
+ * threshold and a system voltage under its SYS_UVLO1/2 thresholds: a load
+ * peak the battery cannot carry (cold, old or nearly empty), on the way to a
+ * brown-out. Stock's battery current limiter then caps the big CPU clusters,
+ * at the frequencies above which the gs201 device tree marks the operating
+ * points turbo-mode. So that is what happens here: for DROOP_HOLD_MS after
+ * such an interrupt no CPU may use its boost frequencies. The thresholds
+ * are the ones the charger has (the bootloader's; they read as stock's).
+ */
+#define DROOP_HOLD_MS	10000
+
+static void droop_set(struct max77759_charger *chg, bool hold)
+{
+	struct cpufreq_frequency_table *pos;
+	struct cpufreq_policy *policy;
+	struct freq_qos_request *req;
+	unsigned int cpu;
+	s32 limit;
+
+	guard(mutex)(&chg->droop_lock);
+
+	for_each_possible_cpu(cpu) {
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy)
+			continue;
+		/* Once per policy */
+		if (cpumask_first(policy->related_cpus) != cpu)
+			goto put;
+
+		limit = FREQ_QOS_MAX_DEFAULT_VALUE;
+		if (hold && policy->freq_table) {
+			limit = 0;
+			cpufreq_for_each_valid_entry(pos, policy->freq_table)
+				if (!(pos->flags & CPUFREQ_BOOST_FREQ))
+					limit = max_t(s32, limit, pos->frequency);
+			if (!limit)
+				limit = FREQ_QOS_MAX_DEFAULT_VALUE;
+		}
+
+		req = &chg->droop_reqs[cpu];
+		if (freq_qos_request_active(req))
+			freq_qos_update_request(req, limit);
+		else if (hold)
+			freq_qos_add_request(&policy->constraints, req,
+					     FREQ_QOS_MAX, limit);
+put:
+		cpufreq_cpu_put(policy);
+	}
+}
+
+static void droop_work_item(struct work_struct *work)
+{
+	struct max77759_charger *chg =
+		container_of(work, struct max77759_charger, droop_work.work);
+
+	droop_set(chg, false);
+	dev_info(chg->dev, "battery droop: CPU boost frequencies allowed again\n");
+}
+
+static void droop_trigger(struct max77759_charger *chg, const char *what)
+{
+	/* Quiet while it lasts: the interrupt can repeat many times a second */
+	if (!delayed_work_pending(&chg->droop_work))
+		dev_warn(chg->dev,
+			 "battery droop (%s): no CPU boost frequencies for %u s\n",
+			 what, DROOP_HOLD_MS / 1000);
+	droop_set(chg, true);
+	mod_delayed_work(system_wq, &chg->droop_work,
+			 msecs_to_jiffies(DROOP_HOLD_MS));
+}
+
+static void droop_remove(void *data)
 {
 	struct max77759_charger *chg = data;
+	unsigned int cpu;
 
-	dev_warn_ratelimited(chg->dev,
-			     "Battery over-current threshold crossed\n");
+	cancel_delayed_work_sync(&chg->droop_work);
+	for_each_possible_cpu(cpu)
+		if (freq_qos_request_active(&chg->droop_reqs[cpu]))
+			freq_qos_remove_request(&chg->droop_reqs[cpu]);
+}
+
+static irqreturn_t droop_irq_handler(int irq, void *data)
+{
+	struct max77759_charger *chg = data;
+	int i;
+
+	for (i = 0; i < NUM_IRQS; i++)
+		if (chg->irqs[i] == irq)
+			break;
+	droop_trigger(chg, i < NUM_IRQS ? chgr_irqs_str[i] : "?");
 
 	return irq_handler(irq, data);
 }
+
+/* Writing anything acts as a droop interrupt would: for testing the response */
+static ssize_t droop_test_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	droop_trigger(dev_get_drvdata(dev), "test");
+
+	return count;
+}
+static DEVICE_ATTR_WO(droop_test);
+
+static struct attribute *max77759_charger_attrs[] = {
+	&dev_attr_droop_test.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(max77759_charger);
 
 static int max77759_init_irqhandler(struct max77759_charger *chg)
 {
@@ -596,8 +791,8 @@ static int max77759_init_irqhandler(struct max77759_charger *chg)
 					     "Failed to allocate space for irqname: %s\n",
 					     chgr_irqs_str[i]);
 
-		if (i == BAT_OILO)
-			thread_fn = bat_oilo_irq_handler;
+		if (i == BAT_OILO || i == SYS_UVLO1 || i == SYS_UVLO2)
+			thread_fn = droop_irq_handler;
 		else
 			thread_fn = irq_handler;
 
@@ -901,6 +1096,7 @@ static void guard_release(struct max77759_charger *chg)
 	guard_set_inhibit(chg, false);
 	chg->guard_active = false;
 	chg->guard_band = -2;
+	WRITE_ONCE(chg->guard_cc_ua, 0);
 	dev_info(chg->dev, "temperature guard off\n");
 }
 
@@ -946,6 +1142,7 @@ static void guard_work_item(struct work_struct *work)
 				 decic < 0 ? "-" : "", abs(decic) / 10,
 				 abs(decic) % 10);
 		chg->guard_band = -1;
+		WRITE_ONCE(chg->guard_cc_ua, 0);
 		guard_set_inhibit(chg, true);
 		goto out;
 	}
@@ -960,6 +1157,8 @@ static void guard_work_item(struct work_struct *work)
 
 	fv = min(guard_cv_mv[guard_top_tier(band)], chg->fv_max_mv);
 	cc = div_u64((u64)chg->design_uah * guard_cc_pct[band][tier], 100);
+	WRITE_ONCE(chg->guard_fv_mv, fv);
+	WRITE_ONCE(chg->guard_cc_ua, cc);
 	cc = min(cc, chg->cc_max_ua);
 
 	if (band != chg->guard_band || tier != chg->guard_tier)
@@ -1090,6 +1289,18 @@ static int max77759_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to add devm action to unregister psy notifier\n");
 
+	chg->droop_reqs = devm_kcalloc(dev, num_possible_cpus(),
+				       sizeof(*chg->droop_reqs), GFP_KERNEL);
+	if (!chg->droop_reqs)
+		return -ENOMEM;
+	ret = devm_mutex_init(dev, &chg->droop_lock);
+	if (ret)
+		return ret;
+	INIT_DELAYED_WORK(&chg->droop_work, droop_work_item);
+	ret = devm_add_action_or_reset(dev, droop_remove, chg);
+	if (ret)
+		return ret;
+
 	ret = max77759_init_irqhandler(chg);
 	if (ret)
 		return ret;
@@ -1114,6 +1325,7 @@ static struct platform_driver max77759_charger_driver = {
 	.driver = {
 		.name = "max77759-charger",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.dev_groups = max77759_charger_groups,
 	},
 	.probe = max77759_charger_probe,
 	.id_table = max77759_charger_id,
