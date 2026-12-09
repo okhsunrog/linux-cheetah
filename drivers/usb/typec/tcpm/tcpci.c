@@ -39,6 +39,8 @@ struct tcpci {
 	struct regmap *regmap;
 	unsigned int alert_mask;
 	unsigned int rx_type_mask;
+	bool pd_rx_enabled;
+	bool vconn_enabled;
 
 	bool controls_vbus;
 
@@ -344,6 +346,31 @@ static void tcpci_set_partner_usb_comm_capable(struct tcpc_dev *tcpc, bool capab
 		tcpci->data->set_partner_usb_comm_capable(tcpci, tcpci->data, capable);
 }
 
+/*
+ * Only the VCONN source may talk to the cable plug (USB PD), so SOP'
+ * is received only while this port supplies VCONN. A sink that acknowledged SOP'
+ * packets would answer in place of the cable's e-marker: its GoodCRC collides with
+ * the e-marker's, the source never gets the cable's identity and keeps retrying.
+ */
+static int tcpci_write_rx_detect(struct tcpci *tcpci)
+{
+	unsigned int reg = 0;
+	int ret;
+
+	if (tcpci->pd_rx_enabled) {
+		reg = TCPC_RX_DETECT_SOP | TCPC_RX_DETECT_HARD_RESET;
+		if (tcpci->data->cable_comm_capable && tcpci->vconn_enabled)
+			reg |= TCPC_RX_DETECT_SOP1;
+	}
+
+	tcpci->rx_type_mask = reg;
+	ret = regmap_write(tcpci->regmap, TCPC_RX_DETECT, reg);
+	if (ret < 0)
+		return ret;
+
+	return 0;
+}
+
 static int tcpci_set_vconn(struct tcpc_dev *tcpc, bool enable)
 {
 	struct tcpci *tcpci = tcpc_to_tcpci(tcpc);
@@ -356,9 +383,17 @@ static int tcpci_set_vconn(struct tcpc_dev *tcpc, bool enable)
 			return ret;
 	}
 
-	return regmap_update_bits(tcpci->regmap, TCPC_POWER_CTRL,
-				TCPC_POWER_CTRL_VCONN_ENABLE,
-				enable ? TCPC_POWER_CTRL_VCONN_ENABLE : 0);
+	ret = regmap_update_bits(tcpci->regmap, TCPC_POWER_CTRL,
+				 TCPC_POWER_CTRL_VCONN_ENABLE,
+				 enable ? TCPC_POWER_CTRL_VCONN_ENABLE : 0);
+	if (ret < 0)
+		return ret;
+
+	tcpci->vconn_enabled = enable;
+	if (tcpci->pd_rx_enabled)
+		return tcpci_write_rx_detect(tcpci);
+
+	return 0;
 }
 
 static int tcpci_enable_auto_vbus_discharge(struct tcpc_dev *dev, bool enable)
@@ -484,21 +519,9 @@ static int tcpci_set_roles(struct tcpc_dev *tcpc, bool attached,
 static int tcpci_set_pd_rx(struct tcpc_dev *tcpc, bool enable)
 {
 	struct tcpci *tcpci = tcpc_to_tcpci(tcpc);
-	unsigned int reg = 0;
-	int ret;
 
-	if (enable) {
-		reg = TCPC_RX_DETECT_SOP | TCPC_RX_DETECT_HARD_RESET;
-		if (tcpci->data->cable_comm_capable)
-			reg |= TCPC_RX_DETECT_SOP1;
-	}
-
-	tcpci->rx_type_mask = reg;
-	ret = regmap_write(tcpci->regmap, TCPC_RX_DETECT, reg);
-	if (ret < 0)
-		return ret;
-
-	return 0;
+	tcpci->pd_rx_enabled = enable;
+	return tcpci_write_rx_detect(tcpci);
 }
 
 static int tcpci_get_vbus(struct tcpc_dev *tcpc)
