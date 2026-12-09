@@ -678,6 +678,19 @@ config CHARGER_MAX77759
 
 	  If built as a module, it will be called max77759_charger.
 
+config CHARGER_PCA9468
+	tristate "NXP PCA9468 direct charger driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say M or Y here to enable the NXP PCA9468, a 2:1 switched-capacitor
+	  direct charger, with a USB PD programmable power supply (PPS) as
+	  its source: the Google Pixel 6 and 7 series. It needs a USB Type-C
+	  port manager for the PPS requests and a main charger that takes
+	  over outside the direct charging range.
+
+	  If built as a module, it will be called pca9468_charger.
+
 config CHARGER_MAX77976
 	tristate "Maxim MAX77976 battery charger driver"
 	depends on I2C
