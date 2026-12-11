@@ -63,6 +63,10 @@ static char guard_psy[32] = "max170xx_battery";
 module_param_string(guard_psy, guard_psy, sizeof(guard_psy), 0444);
 MODULE_PARM_DESC(guard_psy, "Battery power supply whose temp and voltage_now the guard reads");
 
+static char guard_dc_psy[32] = "pca9468-charger";
+module_param_string(guard_dc_psy, guard_dc_psy, sizeof(guard_dc_psy), 0444);
+MODULE_PARM_DESC(guard_dc_psy, "Direct charger whose charge_type tells the guard it tapers (adaptive: at its float voltage)");
+
 #define GUARD_PERIOD_MS			30000
 #define GUARD_TAPER_MS			10000	/* at a tier's voltage, charging */
 #define GUARD_RETRY_MS			2000	/* while there is no reading */
@@ -1385,20 +1389,60 @@ static void guard_set_limits(struct max77759_charger *chg, u32 cc_ua,
 }
 
 /*
+ * Is the charger that feeds the battery holding it at its float voltage
+ * (tapering), rather than at its current limit? Stock switches tiers and
+ * compensates the float only in taper: under its current, the battery may
+ * take less than a tier allows for other reasons (an input limit, the
+ * system's load on a direct charger), which isn't the end of the tier.
+ */
+static bool guard_tapering(struct max77759_charger *chg)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	bool bypass;
+	u32 dtls;
+	int ret;
+
+	scoped_guard(mutex, &chg->lock)
+		bypass = chg->bypass;
+
+	if (bypass) {
+		psy = power_supply_get_by_name(guard_dc_psy);
+		if (!psy)
+			return false;
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CHARGE_TYPE,
+						&val);
+		power_supply_put(psy);
+		return !ret && val.intval == POWER_SUPPLY_CHARGE_TYPE_ADAPTIVE;
+	}
+
+	if (regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_01, &dtls))
+		return false;
+	switch (FIELD_GET(MAX77759_CHGR_REG_CHG_DETAILS_01_CHG_DTLS, dtls)) {
+	case MAX77759_CHGR_CHG_DTLS_CV:
+	case MAX77759_CHGR_CHG_DTLS_TO:
+	case MAX77759_CHGR_CHG_DTLS_DONE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
  * IR-drop compensation, as stock's msc_logic_irdrop() does: the charger
  * regulates its float at its own battery sense, the gauge reads the cell
  * behind the sense resistor and the contacts (~60 mOhm: 30 mV at 0.5 A), so
  * the cell tapers under the tier's voltage. While the main charger charges at
  * a tier's voltage, raise its float a step once the gauge has read more than
- * GUARD_COMP_UTV_UV under the tier for GUARD_COMP_DEBOUNCE readings; lower
+ * GUARD_COMP_UTV_UV under the tier for GUARD_COMP_DEBOUNCE readings in taper; lower
  * it a step as soon as the gauge reads over the tier, and hold off raising
  * for a while. Never more than 2 % over the tier (and the chip stops at
  * 4.5 V). Anything else (another tier or band, not charging, a direct
  * charger feeding the battery, a hold) drops it: the cell voltage is what
  * the tier limits, the float over it only makes up for the drop.
  */
-static u32 guard_comp(struct max77759_charger *chg, bool keep, u32 fv,
-		      int uv, int ua, unsigned int *next_ms)
+static u32 guard_comp(struct max77759_charger *chg, bool keep, bool taper,
+		      u32 fv, int uv, int ua, unsigned int *next_ms)
 {
 	u32 cap = min(fv * GUARD_COMP_DPCT / 1000, GUARD_COMP_HW_MAX_MV) - fv;
 	u32 comp = chg->guard_comp_mv;
@@ -1420,7 +1464,7 @@ static u32 guard_comp(struct max77759_charger *chg, bool keep, u32 fv,
 	} else {
 		if (chg->guard_comp_cnt < 0)
 			chg->guard_comp_cnt++;
-		else if (uv >= (int)fv * 1000 - GUARD_COMP_UTV_UV)
+		else if (!taper || uv >= (int)fv * 1000 - GUARD_COMP_UTV_UV)
 			chg->guard_comp_cnt = 0;
 		else if (++chg->guard_comp_cnt >= GUARD_COMP_DEBOUNCE) {
 			comp += GUARD_COMP_STEP_MV;
@@ -1500,7 +1544,7 @@ static void guard_work_item(struct work_struct *work)
 		container_of(work, struct max77759_charger, guard_work.work);
 	int decic = 0, uv = 0, ua = 0, band, tier, top;
 	unsigned int next_ms = GUARD_PERIOD_MS;
-	bool read_ok;
+	bool read_ok, taper = false;
 	u32 fv, cc;
 
 	limit_update(chg);
@@ -1563,7 +1607,8 @@ static void guard_work_item(struct work_struct *work)
 		u32 next_ua = div_u64((u64)chg->design_uah *
 				      guard_cc_pct[band][tier + 1], 100);
 
-		if (ua > next_ua)
+		taper = guard_tapering(chg);
+		if (!taper || ua > next_ua)
 			chg->guard_switch_cnt = 0;
 		else if (++chg->guard_switch_cnt >= GUARD_SWITCH_CNT) {
 			tier++;
@@ -1589,9 +1634,11 @@ static void guard_work_item(struct work_struct *work)
 			 fv, cc);
 
 	/* The direct charger follows guard_fv_mv: the tier, uncompensated */
+	if (tier == top && band == chg->guard_band)
+		taper = guard_tapering(chg);
 	set_float_voltage_limit(chg, fv + guard_comp(chg,
 			band == chg->guard_band && tier == chg->guard_tier,
-			fv, uv, ua, &next_ms));
+			taper, fv, uv, ua, &next_ms));
 	guard_set_limits(chg, cc, false);
 	chg->guard_band = band;
 	chg->guard_tier = tier;
