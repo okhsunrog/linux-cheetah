@@ -190,6 +190,7 @@ struct pca9468_charger {
 	struct power_supply *main;	/* main charger */
 	struct notifier_block nb;
 	struct delayed_work work;
+	struct work_struct src_work;	/* a running converter's source changed */
 	struct mutex lock;		/* the state below */
 
 	/* From the device tree */
@@ -205,6 +206,7 @@ struct pca9468_charger {
 
 	u32 cc_ua;			/* battery charge current allowed */
 	u32 fv_uv;			/* battery float voltage */
+	u32 fv_final_uv;		/* the float at the end of the charge */
 	u32 iin_cc_ua;			/* input current target */
 
 	u32 ta_vol_uv, ta_cur_ua;	/* requested from the source */
@@ -384,6 +386,11 @@ static int pca9468_read_limits(struct pca9468_charger *pca)
 
 	pca->cc_ua = max(cc, 0);
 	pca->fv_uv = clamp(fv, PCA9468_VFLOAT_MIN_UV, PCA9468_VFLOAT_MAX_UV);
+	/* A step-charging tier below the last ends in a higher float, not here */
+	if (pca9468_psy_get(pca->main, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+			    &fv) || fv < (int)pca->fv_uv)
+		fv = pca->fv_uv;
+	pca->fv_final_uv = fv;
 
 	return 0;
 }
@@ -829,7 +836,7 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 				 enum pca9468_loop *loop, int *iin, int *vbat)
 {
 	unsigned int sts_a, sts_b, int1_sts;
-	u32 iin_cc;
+	u32 iin_cc, old_fv;
 	u8 adc[9];
 	int ret;
 
@@ -847,6 +854,11 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 	*iin = pca9468_adc_iin_ua(pca, adc);
 	*vbat = pca9468_adc_vbat_uv(adc);
 
+	/* First: an unplug stops the chip too, and is no fault */
+	if (pca9468_src_online(pca) != PCA9468_SRC_ONLINE_PPS) {
+		pca9468_stop(pca, "the source left PPS");
+		return -ENODEV;
+	}
 	if (!(sts_b & PCA9468_STS_B_ACTIVE))
 		return pca9468_fail(pca, "stopped switching");
 	if (int1_sts & PCA9468_INT1_TEMP_REG)
@@ -854,16 +866,13 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 	if (*vbat <= PCA9468_VBAT_MIN_UV)
 		return pca9468_fail(pca, "battery voltage low");
 
-	if (pca9468_src_online(pca) != PCA9468_SRC_ONLINE_PPS) {
-		pca9468_stop(pca, "the source left PPS");
-		return -ENODEV;
-	}
 	if (!direct) {
 		pca9468_stop(pca, "disabled");
 		return -ECANCELED;
 	}
 
 	/* The battery's limits move with its voltage and temperature */
+	old_fv = pca->fv_uv;
 	ret = pca9468_read_limits(pca);
 	if (ret || pca->cc_ua < 2 * PCA9468_TA_MIN_CUR_UA) {
 		pca->finished = !ret;
@@ -893,6 +902,16 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 		pca->cc_at_limit = false;
 		pca9468_set_iin_cfg(pca, iin_cc);
 		pca9468_set_vfloat(pca, pca->fv_uv);
+	} else if (pca->fv_uv != old_fv) {
+		pca9468_set_vfloat(pca, pca->fv_uv);
+	}
+	/* A higher float (the next step-charging tier): current again */
+	if (pca->fv_uv > old_fv && pca->state >= PCA9468_PRE_CV) {
+		dev_info(pca->dev, "float voltage %u -> %u mV: back to cc\n",
+			 old_fv / 1000, pca->fv_uv / 1000);
+		pca->cc_vol_tried = false;
+		pca->cc_at_limit = false;
+		pca9468_set_state(pca, PCA9468_CC);
 	}
 
 	if (sts_a & PCA9468_STS_A_VIN_UV)
@@ -1126,8 +1145,11 @@ static int pca9468_cv(struct pca9468_charger *pca)
 		break;
 	}
 
-	/* The rest is the main charger's: its taper and its termination */
-	if (iin < (int)pca->iin_topoff_ua &&
+	/*
+	 * The rest is the main charger's: its taper and its termination. At
+	 * an earlier tier's float, hold on: the next tier raises it.
+	 */
+	if (iin < (int)pca->iin_topoff_ua && pca->fv_uv >= pca->fv_final_uv &&
 	    vbat >= (int)pca->fv_uv - PCA9468_VFLOAT_EOC_OFFSET_UV) {
 		pca->finished = true;
 		pca9468_stop(pca, "input current below the top-off level");
@@ -1218,6 +1240,16 @@ static void pca9468_work(struct work_struct *work)
 	schedule_delayed_work(&pca->work, msecs_to_jiffies(ret));
 }
 
+static void pca9468_src_work(struct work_struct *work)
+{
+	struct pca9468_charger *pca =
+		container_of(work, struct pca9468_charger, src_work);
+
+	if (READ_ONCE(pca->state) != PCA9468_IDLE &&
+	    pca9468_src_online(pca) < PCA9468_SRC_ONLINE_FIXED)
+		mod_delayed_work(system_wq, &pca->work, 0);
+}
+
 static int pca9468_psy_notify(struct notifier_block *nb, unsigned long evt,
 			      void *data)
 {
@@ -1229,12 +1261,16 @@ static int pca9468_psy_notify(struct notifier_block *nb, unsigned long evt,
 		return NOTIFY_OK;
 
 	/*
-	 * Only an idle converter is hurried along (a source arrived or left);
-	 * a running one polls, and its own requests end up here as well.
+	 * An idle converter is hurried along (a source arrived or left). A
+	 * running one polls, and its own requests end up here as well, so it
+	 * is only woken when the source is gone (looked at outside this
+	 * atomic chain).
 	 */
 	if (READ_ONCE(pca->state) == PCA9468_IDLE &&
 	    (!pca->src || psy == pca->src))
 		mod_delayed_work(system_wq, &pca->work, msecs_to_jiffies(500));
+	else if (psy == pca->src)
+		schedule_work(&pca->src_work);
 
 	return NOTIFY_OK;
 }
@@ -1326,6 +1362,7 @@ static void pca9468_shutdown_action(void *data)
 	struct pca9468_charger *pca = data;
 
 	power_supply_unreg_notifier(&pca->nb);
+	cancel_work_sync(&pca->src_work);
 	cancel_delayed_work_sync(&pca->work);
 	scoped_guard(mutex, &pca->lock)
 		pca9468_stop(pca, "driver removed");
@@ -1378,6 +1415,7 @@ static int pca9468_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(pca->psy), "power supply\n");
 
 	INIT_DELAYED_WORK(&pca->work, pca9468_work);
+	INIT_WORK(&pca->src_work, pca9468_src_work);
 	pca->nb.notifier_call = pca9468_psy_notify;
 	ret = power_supply_reg_notifier(&pca->nb);
 	if (ret)
@@ -1398,6 +1436,7 @@ static void pca9468_i2c_shutdown(struct i2c_client *client)
 {
 	struct pca9468_charger *pca = i2c_get_clientdata(client);
 
+	cancel_work_sync(&pca->src_work);
 	cancel_delayed_work_sync(&pca->work);
 	scoped_guard(mutex, &pca->lock)
 		pca9468_stop(pca, "shutdown");
