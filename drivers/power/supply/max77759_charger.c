@@ -24,6 +24,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/string_choices.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 /* Default values for Fast Charge Current & Float Voltage */
@@ -91,6 +92,24 @@ static const u8 guard_cc_pct[GUARD_NBANDS][GUARD_NTIERS] = {
 	{  30,  0,  0 },	/* 48-55 C */
 };
 
+/*
+ * Thermal limit on charging, for the skin temperature: the levels of the
+ * stock phone's charging cooling device (chg_mdis in Google's google_cpm.c,
+ * with the mdis tables of the Pixel 7 Pro's google,cpm node). Level 0 sets
+ * no limit, levels 1-25 cap the battery current, and level 26 stops
+ * charging. The cap is 4000 mA less 140 mA a level for this charger (3860
+ * to 500 mA), and 5000 mA less 160 mA a level for a direct charger beside
+ * it (4840 to 1000 mA), which reads it from CONSTANT_CHARGE_CURRENT.
+ *
+ * The level is the higher of two requests: the thermal framework's, as a
+ * cooling device of the PMIC's device tree node, and userspace's, through
+ * CHARGE_CONTROL_LIMIT. The battery temperature guard's limits still apply
+ * and the lower current wins.
+ */
+#define THERM_LEVELS			26
+#define THERM_MAIN_UA(level)		(4000000 - 140000 * (level))
+#define THERM_DIRECT_UA(level)		(5000000 - 160000 * (level))
+
 #define FOREACH_IRQ(S)			\
 	S(AICL),			\
 	S(CHGIN),			\
@@ -147,8 +166,15 @@ struct max77759_charger {
 	int irqs[NUM_IRQS];
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
-	bool inhibit;	/* charge suspended by the temperature guard */
+	bool inhibit;	/* charge suspended: guard_inhibit, or the thermal limit */
+	bool guard_inhibit;	/* charge suspended by the temperature guard */
 	bool bypass;	/* another charger feeds the battery: buck and charger off */
+	u32 base_cc_ua;	/* this charger's current before the thermal limit */
+
+	/* Thermal limit, THERM_LEVELS = charging off */
+	unsigned int therm_cdev_level;	/* the thermal framework's request */
+	unsigned int therm_user_level;	/* userspace's request */
+	unsigned int therm_level;	/* the higher of the two, in force */
 
 	/* Temperature guard */
 	struct delayed_work guard_work;
@@ -381,6 +407,23 @@ static int set_fast_charge_current_limit(struct max77759_charger *chg,
 				  MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, regval);
 }
 
+/* The highest setting at or under cc_ua (the call above rounds up) */
+static int set_fast_charge_current_cap(struct max77759_charger *chg, u32 cc_ua)
+{
+	bool found;
+	u32 regval;
+	int ret;
+
+	ret = linear_range_get_selector_low_array(chgcc_limit_ranges,
+						  ARRAY_SIZE(chgcc_limit_ranges),
+						  cc_ua, &regval, &found);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_02,
+				  MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, regval);
+}
+
 static int get_float_voltage(struct max77759_charger *chg)
 {
 	u32 regval, val;
@@ -459,7 +502,16 @@ static const enum power_supply_property max77759_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 };
+
+static u32 therm_direct_cap(unsigned int level)
+{
+	if (level >= THERM_LEVELS)
+		return 0;
+	return level ? THERM_DIRECT_UA(level) : U32_MAX;
+}
 
 static int max77759_charger_get_property(struct power_supply *psy,
 					 enum power_supply_property psp,
@@ -506,7 +558,8 @@ static int max77759_charger_get_property(struct power_supply *psy,
 	 * which a direct charger beside this one follows. 0 uA: none.
 	 */
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = READ_ONCE(chg->guard_cc_ua);
+		ret = min(READ_ONCE(chg->guard_cc_ua),
+			  therm_direct_cap(READ_ONCE(chg->therm_level)));
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		ret = READ_ONCE(chg->guard_fv_mv) * 1000;
@@ -516,6 +569,13 @@ static int max77759_charger_get_property(struct power_supply *psy,
 			ret = chg->bypass ?
 				POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE :
 				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
+	/* The thermal limit in force, whoever asked for it */
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		ret = READ_ONCE(chg->therm_level);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+		ret = THERM_LEVELS;
 		break;
 	default:
 		ret = -EINVAL;
@@ -527,6 +587,8 @@ static int max77759_charger_get_property(struct power_supply *psy,
 
 static int charger_write_mode(struct max77759_charger *chg,
 			      enum max77759_chgr_mode mode);
+static void therm_set_level(struct max77759_charger *chg, bool user,
+			    unsigned int level);
 
 /*
  * Force discharge: buck and charger off although the input is there, so the
@@ -541,6 +603,13 @@ static int max77759_charger_set_property(struct power_supply *psy,
 	struct max77759_charger *chg = power_supply_get_drvdata(psy);
 	bool bypass;
 	int ret = 0;
+
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
+		if (pval->intval < 0 || pval->intval > THERM_LEVELS)
+			return -EINVAL;
+		therm_set_level(chg, true, pval->intval);
+		return 0;
+	}
 
 	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
 		return -EINVAL;
@@ -572,7 +641,8 @@ static int max77759_charger_set_property(struct power_supply *psy,
 static int max77759_charger_property_is_writeable(struct power_supply *psy,
 						  enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT;
 }
 
 static const struct power_supply_desc max77759_charger_desc = {
@@ -588,8 +658,8 @@ static const struct power_supply_desc max77759_charger_desc = {
 };
 
 /*
- * The mode the hardware gets: buck only while the guard inhibits charging,
- * nothing while a direct charger has the input
+ * The mode the hardware gets: buck only while the guard or the thermal limit
+ * inhibits charging, nothing while a direct charger has the input
  */
 static int charger_write_mode(struct max77759_charger *chg,
 			      enum max77759_chgr_mode mode)
@@ -628,6 +698,94 @@ static int charger_set_mode(struct max77759_charger *chg,
 	chg->mode = mode;
 	return 0;
 }
+
+/*
+ * Under chg->lock: this charger's current, the lower of the guard's (or the
+ * battery's when the guard is off) and the thermal cap, and its mode.
+ */
+static void charger_apply_limits(struct max77759_charger *chg)
+{
+	unsigned int level = chg->therm_level;
+	bool inhibit = chg->guard_inhibit || level >= THERM_LEVELS;
+
+	if (level && level < THERM_LEVELS &&
+	    THERM_MAIN_UA(level) < chg->base_cc_ua)
+		set_fast_charge_current_cap(chg, THERM_MAIN_UA(level));
+	else
+		set_fast_charge_current_limit(chg, chg->base_cc_ua);
+
+	if (chg->inhibit == inhibit)
+		return;
+	chg->inhibit = inhibit;
+	if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+		charger_write_mode(chg, chg->mode);
+}
+
+static void therm_set_level(struct max77759_charger *chg, bool user,
+			    unsigned int level)
+{
+	unsigned int old, new;
+
+	scoped_guard(mutex, &chg->lock) {
+		if (user)
+			chg->therm_user_level = level;
+		else
+			chg->therm_cdev_level = level;
+		old = chg->therm_level;
+		new = max(chg->therm_cdev_level, chg->therm_user_level);
+		if (new == old)
+			return;
+		WRITE_ONCE(chg->therm_level, new);
+		charger_apply_limits(chg);
+	}
+
+	if (new >= THERM_LEVELS)
+		dev_info(chg->dev, "thermal limit %u: charging off\n", new);
+	else if (new)
+		dev_info(chg->dev,
+			 "thermal limit %u: charge at most %u mA, direct %u mA\n",
+			 new, THERM_MAIN_UA(new) / 1000,
+			 THERM_DIRECT_UA(new) / 1000);
+	else
+		dev_info(chg->dev, "thermal limit off\n");
+
+	/* A direct charger polls its limits; userspace hears it now */
+	power_supply_changed(chg->psy);
+}
+
+static int therm_get_max_state(struct thermal_cooling_device *cdev,
+			       unsigned long *state)
+{
+	*state = THERM_LEVELS;
+	return 0;
+}
+
+static int therm_get_cur_state(struct thermal_cooling_device *cdev,
+			       unsigned long *state)
+{
+	struct max77759_charger *chg = cdev->devdata;
+
+	scoped_guard(mutex, &chg->lock)
+		*state = chg->therm_cdev_level;
+	return 0;
+}
+
+static int therm_set_cur_state(struct thermal_cooling_device *cdev,
+			       unsigned long state)
+{
+	struct max77759_charger *chg = cdev->devdata;
+
+	if (state > THERM_LEVELS)
+		return -EINVAL;
+	therm_set_level(chg, false, state);
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops therm_cdev_ops = {
+	.get_max_state = therm_get_max_state,
+	.get_cur_state = therm_get_cur_state,
+	.set_cur_state = therm_set_cur_state,
+};
 
 static int enable_chgin_otg(struct regulator_dev *rdev)
 {
@@ -852,6 +1010,7 @@ static int max77759_charger_init(struct max77759_charger *chg)
 	}
 	chg->fv_max_mv = fv;
 	chg->cc_max_ua = fast_chg_curr;
+	chg->base_cc_ua = fast_chg_curr;
 
 	ret = set_fast_charge_current_limit(chg, fast_chg_curr);
 	if (ret)
@@ -1104,23 +1263,22 @@ static int guard_read(int *decic, int *uv, int *ua)
 	return ret;
 }
 
-static void guard_set_inhibit(struct max77759_charger *chg, bool inhibit)
+/* The guard's current (and whether it allows charging), under the thermal cap */
+static void guard_set_limits(struct max77759_charger *chg, u32 cc_ua,
+			     bool inhibit)
 {
 	guard(mutex)(&chg->lock);
 
-	if (chg->inhibit == inhibit)
-		return;
-	chg->inhibit = inhibit;
-	if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
-		charger_write_mode(chg, chg->mode);
+	chg->base_cc_ua = cc_ua;
+	chg->guard_inhibit = inhibit;
+	charger_apply_limits(chg);
 }
 
 /* Back to the limits from the battery description, charging allowed */
 static void guard_release(struct max77759_charger *chg)
 {
 	set_float_voltage_limit(chg, chg->fv_max_mv);
-	set_fast_charge_current_limit(chg, chg->cc_max_ua);
-	guard_set_inhibit(chg, false);
+	guard_set_limits(chg, chg->cc_max_ua, false);
 	chg->guard_active = false;
 	chg->guard_band = -2;
 	WRITE_ONCE(chg->guard_cc_ua, 0);
@@ -1171,7 +1329,7 @@ static void guard_work_item(struct work_struct *work)
 				 abs(decic) % 10);
 		chg->guard_band = -1;
 		WRITE_ONCE(chg->guard_cc_ua, 0);
-		guard_set_inhibit(chg, true);
+		guard_set_limits(chg, chg->base_cc_ua, true);
 		goto out;
 	}
 
@@ -1215,8 +1373,7 @@ static void guard_work_item(struct work_struct *work)
 			 fv, cc);
 
 	set_float_voltage_limit(chg, fv);
-	set_fast_charge_current_limit(chg, cc);
-	guard_set_inhibit(chg, false);
+	guard_set_limits(chg, cc, false);
 	chg->guard_band = band;
 	chg->guard_tier = tier;
 out:
@@ -1349,6 +1506,22 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	ret = max77759_init_irqhandler(chg);
 	if (ret)
 		return ret;
+
+	/*
+	 * The thermal limit, as a cooling device of the PMIC's node (this
+	 * device's, see above): a thermal zone's cooling map can point at it.
+	 * Charging works without one.
+	 */
+	if (of_property_present(dev->of_node, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = devm_thermal_of_cooling_device_register(dev, 0,
+							       "max77759-charger",
+							       chg,
+							       &therm_cdev_ops);
+		if (IS_ERR(cdev))
+			dev_warn(dev, "no cooling device: %pe\n", cdev);
+	}
 
 	/* 4926 mAh: the battery in our device tree, if it doesn't say */
 	if (!chg->design_uah)
