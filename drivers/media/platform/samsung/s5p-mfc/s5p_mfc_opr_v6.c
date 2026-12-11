@@ -710,6 +710,20 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 		ctx->dpb_used = 0;
 	}
 
+	/*
+	 * For VP9 the v15 firmware by default ignores the DPB stride
+	 * registers and writes the frame with a stride of its own, which
+	 * differs from ours unless the width is a multiple of 64. Ask for
+	 * the strides we set (as Google's driver does: "vp9_stride_align").
+	 */
+	if (IS_MFCV15(dev) && ctx->codec_mode == S5P_FIMV_CODEC_VP9_DEC) {
+		u32 opt = readl(mfc_regs->d_init_buffer_options);
+
+		opt &= ~S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_MASK_V15;
+		opt |= S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_SET_V15;
+		writel(opt, mfc_regs->d_init_buffer_options);
+	}
+
 	for (i = 0; !dev->dynamic_dpb && i < ctx->total_dpb_count; i++) {
 		/* Bank2 */
 		mfc_debug(2, "Luma %d: %zx\n", i,
