@@ -27,6 +27,10 @@
 #define S5P_FIMV_D_USED_DPB_FLAG_LOWER_V15	0xF724
 #define S5P_FIMV_D_INIT_BUF_OPT_DYNAMIC_DPB_V15	BIT(3)
 
+/* VP9 decoder stride: 0 = 16 byte aligned, 1 = 64 (Google); 2 = the stride registers (as observed) */
+#define S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_MASK_V15	(0x3 << 7)
+#define S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_SET_V15	(0x2 << 7)
+
 /* MFCv15 variant defines */
 #define MFC_VERSION_V15			0xF0
 #define MFC_HW_VERSION_V15		0x15060000
