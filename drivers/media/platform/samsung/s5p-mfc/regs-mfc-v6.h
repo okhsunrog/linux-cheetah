@@ -85,6 +85,8 @@
 
 #define S5P_FIMV_ERROR_CODE_V6			0xf074
 #define S5P_FIMV_ERR_WARNINGS_START_V6		160
+/* Header parsing found no sequence header (seen for a buffer holding an AUD alone) */
+#define S5P_FIMV_ERR_HEADER_NOT_FOUND_V6	102
 #define S5P_FIMV_ERR_DEC_MASK_V6		0xffff
 #define S5P_FIMV_ERR_DEC_SHIFT_V6		0
 #define S5P_FIMV_ERR_DSPL_MASK_V6		0xffff0000

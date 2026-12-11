@@ -521,6 +521,46 @@ static void s5p_mfc_handle_error(struct s5p_mfc_dev *dev,
 	wake_up_dev(dev, reason, err);
 }
 
+/*
+ * Header parsing found no sequence header in the buffer: an access unit
+ * delimiter or SEI alone, as a client that queues one NAL unit per buffer
+ * (Chromium) sends first. The stateful decoder skips data until a header
+ * (dev-decoder.rst, "Initialization"): return the buffer as used and parse
+ * the next one, instead of failing the instance.
+ */
+static bool s5p_mfc_no_seq_header(struct s5p_mfc_dev *dev, unsigned int err)
+{
+	unsigned int dec_err = s5p_mfc_hw_call(dev->mfc_ops, err_dec, err);
+
+	if (IS_MFCV6_PLUS(dev))
+		return dec_err == S5P_FIMV_ERR_HEADER_NOT_FOUND_V6;
+	return dec_err == S5P_FIMV_ERR_NO_VALID_SEQ_HDR;
+}
+
+static void s5p_mfc_handle_no_seq_header(struct s5p_mfc_ctx *ctx,
+					 unsigned int err)
+{
+	struct s5p_mfc_dev *dev = ctx->dev;
+	struct s5p_mfc_buf *src_buf;
+
+	mfc_debug(2, "No sequence header in the buffer (%08x): next one\n", err);
+	/* Called from the interrupt handler, under dev->irqlock */
+	if (!list_empty(&ctx->src_queue)) {
+		src_buf = list_first_entry(&ctx->src_queue, struct s5p_mfc_buf,
+					   list);
+		list_del(&src_buf->list);
+		ctx->src_queue_cnt--;
+		vb2_buffer_done(&src_buf->b->vb2_buf, VB2_BUF_STATE_DONE);
+	}
+	s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
+	clear_work_bit(ctx);
+	if (ctx->src_queue_cnt >= 1)
+		set_work_bit(ctx);
+	WARN_ON(test_and_clear_bit(0, &dev->hw_lock) == 0);
+	s5p_mfc_clock_off(dev);
+	s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
+}
+
 /* Header parsing interrupt handling */
 static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 				 unsigned int reason, unsigned int err)
@@ -697,6 +737,12 @@ static irqreturn_t s5p_mfc_irq(int irq, void *priv)
 	switch (reason) {
 	case S5P_MFC_R2H_CMD_ERR_RET:
 		/* An error has occurred */
+		if (ctx && ctx->type == MFCINST_DECODER &&
+		    ctx->state == MFCINST_GOT_INST &&
+		    s5p_mfc_no_seq_header(dev, err)) {
+			s5p_mfc_handle_no_seq_header(ctx, err);
+			break;
+		}
 		if (ctx->state == MFCINST_RUNNING &&
 			(s5p_mfc_hw_call(dev->mfc_ops, err_dec, err) >=
 				dev->warn_start ||
