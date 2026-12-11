@@ -164,6 +164,7 @@ struct max77759_charger {
 	struct mutex retry_lock; /* Protects psy_work_retry_cnt */
 	u32 psy_work_retry_cnt;
 	int irqs[NUM_IRQS];
+	bool awake;		/* holding the system awake: an input is there */
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
 	bool inhibit;	/* charge suspended: guard_inhibit, or the thermal limit */
@@ -825,10 +826,43 @@ static const struct regulator_desc chgin_otg_reg_desc = {
 	.n_voltages = 1,
 };
 
+/*
+ * No system sleep while an input is there: the direct charger beside this
+ * one runs a software loop (a PPS contract lapses without its requests),
+ * and the temperature guard reads the battery every few seconds. Sleep
+ * comes back once the cable is out; plugging in wakes the system (CHGIN).
+ */
+static void charger_update_awake(struct max77759_charger *chg)
+{
+	int input = charger_input_valid(chg);
+
+	if (input < 0)
+		return;
+	if (input && !chg->awake) {
+		pm_stay_awake(chg->dev);
+		chg->awake = true;
+	} else if (!input && chg->awake) {
+		pm_relax(chg->dev);
+		chg->awake = false;
+	}
+}
+
+static void charger_wake_release(void *data)
+{
+	struct max77759_charger *chg = data;
+
+	disable_irq_wake(chg->irqs[CHGIN]);
+	if (chg->awake)
+		pm_relax(chg->dev);
+	chg->awake = false;
+}
+
 static irqreturn_t irq_handler(int irq, void *data)
 {
 	struct max77759_charger *chg = data;
 
+	if (irq == chg->irqs[CHGIN])
+		charger_update_awake(chg);
 	power_supply_changed(chg->psy);
 
 	return IRQ_HANDLED;
@@ -1503,9 +1537,22 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
 	ret = max77759_init_irqhandler(chg);
 	if (ret)
 		return ret;
+	/* Plugging in wakes the system (if the interrupt parent can) */
+	ret = enable_irq_wake(chg->irqs[CHGIN]);
+	if (ret) {
+		dev_info(dev, "CHGIN cannot wake the system: %d\n", ret);
+	} else {
+		ret = devm_add_action_or_reset(dev, charger_wake_release, chg);
+		if (ret)
+			return ret;
+	}
+	charger_update_awake(chg);
 
 	/*
 	 * The thermal limit, as a cooling device of the PMIC's node (this
