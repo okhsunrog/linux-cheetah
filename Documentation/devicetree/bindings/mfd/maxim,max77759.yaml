@@ -34,6 +34,13 @@ properties:
   reg:
     maxItems: 1
 
+  "#cooling-cells":
+    description:
+      The charger's thermal limit on charging, as a cooling device. State
+      0 sets no limit; higher states lower the charge current; the highest
+      stops charging.
+    const: 2
+
   gpio:
     $ref: /schemas/gpio/maxim,max77759-gpio.yaml
 
