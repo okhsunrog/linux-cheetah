@@ -49,6 +49,12 @@ properties:
 
     additionalProperties: false
 
+  adc:
+    type: object
+    $ref: /schemas/iio/adc/samsung,s2mpg13-adc.yaml
+    description:
+      The NTC thermistor inputs of the power meter.
+
   regulators:
     type: object
     $ref: /schemas/regulator/samsung,s2mpg13-regulator.yaml
@@ -67,6 +73,11 @@ examples:
   - |
     pmic {
         compatible = "samsung,s2mpg13-pmic";
+
+        adc {
+            compatible = "samsung,s2mpg13-adc";
+            #io-channel-cells = <1>;
+        };
 
         gpio {
             compatible = "samsung,s2mpg13-gpio";
