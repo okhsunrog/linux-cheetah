@@ -243,6 +243,7 @@ struct s5p_mfc_buf_size {
 
 struct s5p_mfc_ctx;
 size_t s5p_mfc_dec_nv12_size(const struct s5p_mfc_ctx *ctx);
+void s5p_mfc_dec_stream_fmt(struct s5p_mfc_ctx *ctx);
 
 struct s5p_mfc_variant {
 	unsigned int version;
@@ -654,10 +655,16 @@ struct s5p_mfc_codec_ops {
  *			v4l2 control framework
  * @ctrl_handler:	handler for v4l2 framework
  * @scratch_buf_size:	scratch buffer size
- * @is_10bit:		state to check 10bit support
+ * @is_10bit:		state to check 10bit support; for a decoder, whether
+ *			the stream has more than 8 bits per sample
  * @is_422:		state to check YUV422 10bit format
+ * @dst_fmt_set:	the client has set the decoder's CAPTURE format itself
  * @chroma_size_1:	size of a chroma third plane
  * @stride:		size of stride for all planes
+ * @stride_2bit:	stride of the planes with the lower 2 bits, when a 10
+ *			bit stream is decoded to an 8 bit format
+ * @luma_2bit_size:	size of the luma's plane of lower 2 bits
+ * @chroma_2bit_size:	size of the chroma's plane of lower 2 bits
  */
 struct s5p_mfc_ctx {
 	struct s5p_mfc_dev *dev;
@@ -763,7 +770,11 @@ struct s5p_mfc_ctx {
 	size_t scratch_buf_size;
 	int is_10bit;
 	int is_422;
+	bool dst_fmt_set;
 	int stride[VB2_MAX_PLANE_COUNT];
+	int stride_2bit;
+	unsigned int luma_2bit_size;
+	unsigned int chroma_2bit_size;
 };
 
 /*

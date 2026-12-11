@@ -483,10 +483,53 @@ static int calc_plane(int width, int height)
 		(mbY * S5P_FIMV_NUM_PIXELS_IN_MB_ROW_V6);
 }
 
-/* Bytes of a one-buffer NV12 frame: both planes and the firmware's margin */
+/* A 10 bit stream written as 8 bit planes with the lower 2 bits apart */
+static bool s5p_mfc_dec_is_8plus2(const struct s5p_mfc_ctx *ctx)
+{
+	return ctx->is_10bit && ctx->dst_fmt->fourcc != V4L2_PIX_FMT_P010;
+}
+
+/* What the firmware wants after the last plane of a frame in one buffer */
+static unsigned int s5p_mfc_dec_plane_pad(const struct s5p_mfc_ctx *ctx)
+{
+	return ctx->is_10bit ? S5P_FIMV_D_10BIT_PLANE_EXTRA_V15 :
+			       S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+}
+
+/*
+ * Bytes of a one-buffer NV12 or P010 frame: both planes and the firmware's
+ * margin, and for a 10 bit stream written as NV12 the two planes of lower
+ * bits after that.
+ */
 size_t s5p_mfc_dec_nv12_size(const struct s5p_mfc_ctx *ctx)
 {
-	return ctx->luma_size + ctx->chroma_size + S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+	return ctx->luma_size + ctx->chroma_size + s5p_mfc_dec_plane_pad(ctx) +
+	       ctx->luma_2bit_size + ctx->chroma_2bit_size;
+}
+
+/*
+ * A 10 bit stream in an 8 bit format (MFC v15): the firmware writes the upper
+ * 8 bits of each sample as an ordinary 8 bit plane, and the lower 2 bits as
+ * a plane of their own that the client does not look at. Sizes as in
+ * Google's driver (NV12M_S10B: S10B_8B_STRIDE(), NV12M_Y_2B_SIZE() ...).
+ */
+static void s5p_mfc_dec_calc_8plus2_size(struct s5p_mfc_ctx *ctx)
+{
+	unsigned int extra = S5P_FIMV_D_10BIT_PLANE_EXTRA_V15;
+	unsigned int w4 = ALIGN(ctx->img_width / 4, 16);
+
+	ctx->stride[0] = ALIGN(ctx->img_width, 64);
+	ctx->stride[1] = ctx->stride[0];
+	ctx->stride_2bit = ALIGN((ctx->img_width + 3) / 4, 16);
+	ctx->luma_size = ctx->stride[0] * ctx->buf_height;
+	ctx->chroma_size = ctx->stride[1] * ctx->buf_height / 2;
+	ctx->luma_2bit_size = w4 * ctx->buf_height + extra;
+	ctx->chroma_2bit_size = w4 * ctx->buf_height / 2 + extra;
+	if (ctx->dst_fmt->num_planes > 1) {
+		/* Each buffer: the 8 bit plane, then its 2 bit one */
+		ctx->luma_size += extra + ctx->luma_2bit_size;
+		ctx->chroma_size += extra + ctx->chroma_2bit_size;
+	}
 }
 
 static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
@@ -495,11 +538,30 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 	ctx->buf_width = ALIGN(ctx->img_width, S5P_FIMV_NV12MT_HALIGN_V6);
 	ctx->buf_height = ALIGN(ctx->img_height, S5P_FIMV_NV12MT_VALIGN_V6);
 	ctx->chroma_size_1 = 0;
+	ctx->luma_2bit_size = 0;
+	ctx->chroma_2bit_size = 0;
+	ctx->stride_2bit = 0;
 	mfc_debug(2, "SEQ Done: Movie dimensions %dx%d,\n"
 			"buffer dimensions: %dx%d\n", ctx->img_width,
 			ctx->img_height, ctx->buf_width, ctx->buf_height);
 
+	if (s5p_mfc_dec_is_8plus2(ctx)) {
+		s5p_mfc_dec_calc_8plus2_size(ctx);
+		goto mv_size;
+	}
+
 	switch (ctx->dst_fmt->fourcc) {
+	case V4L2_PIX_FMT_P010:
+		/*
+		 * One buffer, laid out as V4L2 P010: 16 bit samples, the
+		 * chroma right after the luma's bytesperline * height. The
+		 * stride as Google's NV12N_P010 has it.
+		 */
+		ctx->stride[0] = ALIGN(ctx->img_width * 2, 128);
+		ctx->stride[1] = ctx->stride[0];
+		ctx->luma_size = ctx->stride[0] * ctx->buf_height;
+		ctx->chroma_size = ctx->stride[1] * ctx->buf_height / 2;
+		break;
 	case V4L2_PIX_FMT_NV12:
 		/*
 		 * One buffer, laid out as V4L2 NV12: the chroma starts right
@@ -537,6 +599,7 @@ static void s5p_mfc_dec_calc_dpb_size_v6(struct s5p_mfc_ctx *ctx)
 		ctx->chroma_size_1 += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
 	}
 
+mv_size:
 	if (ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
 			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) {
 		if (IS_MFCV12(dev))
@@ -643,10 +706,58 @@ static void s5p_mfc_set_dec_dpb_size(struct s5p_mfc_ctx *ctx)
 {
 	const struct s5p_mfc_regs *mfc_regs = ctx->dev->mfc_regs;
 	unsigned int pad = ctx->dst_fmt->num_planes == 1 ?
-			   S5P_FIMV_D_ALIGN_PLANE_SIZE_V8 : 0;
+			   s5p_mfc_dec_plane_pad(ctx) : 0;
+	unsigned int luma = ctx->luma_size + pad;
+	unsigned int chroma = ctx->chroma_size + pad;
 
-	writel(ctx->luma_size + pad, mfc_regs->d_first_plane_dpb_size);
-	writel(ctx->chroma_size + pad, mfc_regs->d_second_plane_dpb_size);
+	if (s5p_mfc_dec_is_8plus2(ctx)) {
+		/*
+		 * The firmware puts each 2 bit plane right after the size it
+		 * is given for the 8 bit one. In one buffer the 8 bit chroma
+		 * follows the 8 bit luma, so the luma's size is made to
+		 * reach over the chroma, and the chroma's over the luma's 2
+		 * bit plane.
+		 */
+		if (ctx->dst_fmt->num_planes == 1) {
+			luma += ctx->chroma_size;
+			chroma += ctx->luma_2bit_size;
+		} else {
+			luma -= ctx->luma_2bit_size;
+			chroma -= ctx->chroma_2bit_size;
+		}
+		writel(ctx->luma_2bit_size,
+		       mfc_regs->d_first_plane_2bit_dpb_size);
+		writel(ctx->chroma_2bit_size,
+		       mfc_regs->d_second_plane_2bit_dpb_size);
+		writel(ctx->stride_2bit,
+		       mfc_regs->d_first_plane_2bit_dpb_stride_size);
+		writel(ctx->stride_2bit,
+		       mfc_regs->d_second_plane_2bit_dpb_stride_size);
+	}
+	writel(luma, mfc_regs->d_first_plane_dpb_size);
+	writel(chroma, mfc_regs->d_second_plane_dpb_size);
+}
+
+/* 0: NV12(CbCr), 1: NV21(CrCb), 2: YV12(CrCb), 3: I420(CbCr) */
+static void s5p_mfc_set_dec_pixel_format(struct s5p_mfc_ctx *ctx)
+{
+	struct s5p_mfc_dev *dev = ctx->dev;
+	u32 reg = 0;
+
+	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M)
+		reg = 0x3;
+	else if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YVU420M)
+		reg = 0x2;
+	else if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV21M)
+		reg = 0x1;
+	/*
+	 * How a 10 bit stream is written; it means nothing for an 8 bit one.
+	 * Before the header is parsed the stream's depth is unknown: P010
+	 * then, as Google's driver.
+	 */
+	if (IS_MFCV15(dev) && !s5p_mfc_dec_is_8plus2(ctx))
+		reg |= S5P_FIMV_PIXEL_FORMAT_MEM_TYPE_P010_V15;
+	writel(reg, dev->mfc_regs->pixel_format);
 }
 
 /* Set decoding frame buffer */
@@ -668,6 +779,12 @@ static int s5p_mfc_set_dec_frame_buffer_v6(struct s5p_mfc_ctx *ctx)
 	mfc_debug(2, "Setting display delay to %d\n", ctx->display_delay);
 
 	writel(ctx->total_dpb_count, mfc_regs->d_num_dpb);
+	/*
+	 * The CAPTURE format may have changed since the header was parsed,
+	 * and with it how a 10 bit stream is to be written.
+	 */
+	if (IS_MFCV15(dev))
+		s5p_mfc_set_dec_pixel_format(ctx);
 	s5p_mfc_set_dec_dpb_size(ctx);
 	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
 			V4L2_PIX_FMT_YVU420M)
@@ -1883,16 +2000,7 @@ static int s5p_mfc_init_decode_v6(struct s5p_mfc_ctx *ctx)
 	else
 		writel(reg, mfc_regs->d_dec_options);
 
-	/* 0: NV12(CbCr), 1: NV21(CrCb), 2: YV12(CrCb), 3: I420(CbCr) */
-	if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M)
-		writel(0x3, mfc_regs->pixel_format);
-	else if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YVU420M)
-		writel(0x2, mfc_regs->pixel_format);
-	else if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_NV21M)
-		writel(0x1, mfc_regs->pixel_format);
-	else
-		writel(0x0, mfc_regs->pixel_format);
-
+	s5p_mfc_set_dec_pixel_format(ctx);
 
 	/* sei parse */
 	writel(ctx->sei_fp_parse & 0x1, mfc_regs->d_sei_enable);
@@ -2517,6 +2625,26 @@ static int s5p_mfc_get_mv_count_v6(struct s5p_mfc_dev *dev)
 	return readl(dev->mfc_regs->d_min_num_mv);
 }
 
+/* Whether the stream whose header was just parsed has more than 8 bits */
+static int s5p_mfc_get_dec_is_10bit_v6(struct s5p_mfc_dev *dev)
+{
+	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
+	u32 reg;
+
+	if (!IS_MFCV15(dev))
+		return 0;
+	reg = readl(mfc_regs->d_decoded_picture_profile);
+	mfc_debug(2, "Picture profile %08x, least DPB %u %u, 2 bit %u %u\n", reg,
+		  readl(mfc_regs->d_min_first_plane_dpb_size),
+		  readl(mfc_regs->d_min_second_plane_dpb_size),
+		  readl(mfc_regs->d_min_first_plane_2bit_dpb_size),
+		  readl(mfc_regs->d_min_second_plane_2bit_dpb_size));
+	return ((reg >> S5P_FIMV_D_BIT_DEPTH_LUMA_MINUS8_SHIFT_V15) &
+		S5P_FIMV_D_BIT_DEPTH_MINUS8_MASK_V15) ||
+	       ((reg >> S5P_FIMV_D_BIT_DEPTH_CHROMA_MINUS8_SHIFT_V15) &
+		S5P_FIMV_D_BIT_DEPTH_MINUS8_MASK_V15);
+}
+
 static int s5p_mfc_get_min_scratch_buf_size(struct s5p_mfc_dev *dev)
 {
 	return readl(dev->mfc_regs->d_min_scratch_buffer_size);
@@ -2836,6 +2964,22 @@ const struct s5p_mfc_regs *s5p_mfc_init_regs_v6_plus(struct s5p_mfc_dev *dev)
 	R(d_used_dpb_flag_upper, S5P_FIMV_D_USED_DPB_FLAG_UPPER_V15);
 	R(d_used_dpb_flag_lower, S5P_FIMV_D_USED_DPB_FLAG_LOWER_V15);
 
+	/* 10 bit decoding on MFC v15 */
+	R(d_min_first_plane_dpb_size, S5P_FIMV_D_MIN_FIRST_PLANE_DPB_SIZE_V15);
+	R(d_min_second_plane_dpb_size, S5P_FIMV_D_MIN_SECOND_PLANE_DPB_SIZE_V15);
+	R(d_min_first_plane_2bit_dpb_size,
+	  S5P_FIMV_D_MIN_FIRST_PLANE_2BIT_DPB_SIZE_V15);
+	R(d_min_second_plane_2bit_dpb_size,
+	  S5P_FIMV_D_MIN_SECOND_PLANE_2BIT_DPB_SIZE_V15);
+	R(d_first_plane_2bit_dpb_size, S5P_FIMV_D_FIRST_PLANE_2BIT_DPB_SIZE_V15);
+	R(d_second_plane_2bit_dpb_size,
+	  S5P_FIMV_D_SECOND_PLANE_2BIT_DPB_SIZE_V15);
+	R(d_first_plane_2bit_dpb_stride_size,
+	  S5P_FIMV_D_FIRST_PLANE_2BIT_DPB_STRIDE_SIZE_V15);
+	R(d_second_plane_2bit_dpb_stride_size,
+	  S5P_FIMV_D_SECOND_PLANE_2BIT_DPB_STRIDE_SIZE_V15);
+	R(d_decoded_picture_profile, S5P_FIMV_D_DECODED_PICTURE_PROFILE_V15);
+
 done:
 	return &mfc_regs;
 #undef S5P_MFC_REG_ADDR
@@ -2884,6 +3028,7 @@ static const struct s5p_mfc_hw_ops s5p_mfc_ops_v6 = {
 	.get_crop_info_h = s5p_mfc_get_crop_info_h_v6,
 	.get_crop_info_v = s5p_mfc_get_crop_info_v_v6,
 	.get_min_scratch_buf_size = s5p_mfc_get_min_scratch_buf_size,
+	.get_dec_is_10bit = s5p_mfc_get_dec_is_10bit_v6,
 	.get_e_min_scratch_buf_size = s5p_mfc_get_e_min_scratch_buf_size,
 };
 

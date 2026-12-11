@@ -78,6 +78,14 @@ static const struct s5p_mfc_fmt formats[] = {
 		.versions	= MFC_V15_BIT,
 	},
 	{
+		/* 10 bit streams: HEVC Main 10, VP9 profile 2 */
+		.fourcc		= V4L2_PIX_FMT_P010,
+		.codec_mode	= S5P_FIMV_CODEC_NONE,
+		.type		= MFC_FMT_RAW,
+		.num_planes	= 1,
+		.versions	= MFC_V15_BIT,
+	},
+	{
 		.fourcc		= V4L2_PIX_FMT_H264,
 		.codec_mode	= S5P_MFC_CODEC_H264_DEC,
 		.type		= MFC_FMT_DEC,
@@ -194,6 +202,67 @@ static const struct s5p_mfc_fmt *find_format(struct v4l2_format *f, unsigned int
 			return &formats[i];
 	}
 	return NULL;
+}
+
+/* Whether the header was parsed, so that the stream's properties are known */
+static bool s5p_mfc_dec_stream_known(const struct s5p_mfc_ctx *ctx)
+{
+	return ctx->state >= MFCINST_HEAD_PARSED && ctx->state < MFCINST_ABORT;
+}
+
+/*
+ * Whether the MFC can write a stream of this depth in this CAPTURE format. A
+ * 10 bit stream comes out as P010, or as the upper 8 bits of each sample in
+ * the two-plane 8 bit formats (the firmware's "8+2" layout, with the lower
+ * two bits left behind the picture); an 8 bit stream in anything but P010.
+ */
+static bool s5p_mfc_dec_fmt_fits_depth(const struct s5p_mfc_fmt *fmt,
+				       bool is_10bit)
+{
+	if (!is_10bit)
+		return fmt->fourcc != V4L2_PIX_FMT_P010;
+	switch (fmt->fourcc) {
+	case V4L2_PIX_FMT_P010:
+	case V4L2_PIX_FMT_NV12:
+	case V4L2_PIX_FMT_NV12M:
+	case V4L2_PIX_FMT_NV21M:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Until the header is parsed every format can be set */
+static bool s5p_mfc_dec_fmt_fits(const struct s5p_mfc_ctx *ctx,
+				 const struct s5p_mfc_fmt *fmt)
+{
+	return !s5p_mfc_dec_stream_known(ctx) ||
+	       s5p_mfc_dec_fmt_fits_depth(fmt, ctx->is_10bit);
+}
+
+static const struct s5p_mfc_fmt *s5p_mfc_dec_raw_fmt(u32 fourcc)
+{
+	struct v4l2_format f = { .fmt.pix_mp.pixelformat = fourcc };
+
+	return find_format(&f, MFC_FMT_RAW);
+}
+
+/*
+ * Called when a header was parsed, to pick the CAPTURE format that suits the
+ * stream (dev-decoder.rst: the client reads it with G_FMT and may then set
+ * another one that ENUM_FMT lists): P010 for a 10 bit stream, an 8 bit format
+ * for an 8 bit one. A format the client has set itself stays if the stream
+ * can be written in it: FFmpeg sets NV12 before it queues the header and has
+ * no P010 for V4L2, so it gets the 10 bit stream's upper 8 bits.
+ */
+void s5p_mfc_dec_stream_fmt(struct s5p_mfc_ctx *ctx)
+{
+	if (s5p_mfc_dec_fmt_fits_depth(ctx->dst_fmt, ctx->is_10bit) &&
+	    (ctx->dst_fmt_set || !ctx->is_10bit))
+		return;
+	ctx->dst_fmt = s5p_mfc_dec_raw_fmt(ctx->is_10bit ? V4L2_PIX_FMT_P010 :
+							   V4L2_PIX_FMT_NV12);
+	ctx->dst_fmt_set = false;
 }
 
 static struct mfc_control controls[] = {
@@ -317,7 +386,19 @@ static int vidioc_enum_fmt(struct file *file, struct v4l2_fmtdesc *f,
 							bool out)
 {
 	struct s5p_mfc_dev *dev = video_drvdata(file);
+	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+	bool p010_first = !out && s5p_mfc_dec_stream_known(ctx) &&
+			  ctx->is_10bit;
 	int i, j = 0;
+
+	/* A 10 bit stream's own format first: clients take the first they know */
+	if (p010_first) {
+		if (f->index == 0) {
+			f->pixelformat = V4L2_PIX_FMT_P010;
+			return 0;
+		}
+		j = 1;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(formats); ++i) {
 		if (out && formats[i].type != MFC_FMT_DEC)
@@ -325,6 +406,11 @@ static int vidioc_enum_fmt(struct file *file, struct v4l2_fmtdesc *f,
 		else if (!out && formats[i].type != MFC_FMT_RAW)
 			continue;
 		else if ((dev->variant->version_bit & formats[i].versions) == 0)
+			continue;
+		/* Once the stream is known, only what it can be written in */
+		else if (!out && !s5p_mfc_dec_fmt_fits(ctx, &formats[i]))
+			continue;
+		else if (p010_first && formats[i].fourcc == V4L2_PIX_FMT_P010)
 			continue;
 
 		if (j == f->index)
@@ -447,6 +533,7 @@ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct s5p_mfc_dev *dev = video_drvdata(file);
+	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
 	const struct s5p_mfc_fmt *fmt;
 
 	mfc_debug(2, "Type is %d\n", f->type);
@@ -474,6 +561,14 @@ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 			mfc_err("Unsupported format by this MFC version.\n");
 			return -EINVAL;
 		}
+		/*
+		 * A format the parsed stream cannot be written in (an 8 bit
+		 * one the MFC has no 10 bit layout for, or P010 for an 8 bit
+		 * stream): give the stream's own format instead.
+		 */
+		if (!s5p_mfc_dec_fmt_fits(ctx, fmt))
+			f->fmt.pix_mp.pixelformat = ctx->is_10bit ?
+				V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
 	}
 
 	return 0;
@@ -487,6 +582,7 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	int ret = 0;
 	struct v4l2_pix_format_mplane *pix_mp;
 	const struct s5p_mfc_buf_size *buf_size = dev->variant->buf_size;
+	u32 asked = f->fmt.pix_mp.pixelformat;
 
 	mfc_debug_enter();
 	ret = vidioc_try_fmt(file, priv, f);
@@ -507,6 +603,8 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		/* dst_fmt is validated by call to vidioc_try_fmt */
 		ctx->dst_fmt = find_format(f, MFC_FMT_RAW);
+		/* Not the client's own choice if the stream ruled it out */
+		ctx->dst_fmt_set = ctx->dst_fmt->fourcc == asked;
 		/*
 		 * After the header was parsed the plane sizes were worked out
 		 * for the old format; NV12 in one buffer lays them out
@@ -514,7 +612,9 @@ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		 */
 		if (ctx->state == MFCINST_HEAD_PARSED)
 			s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
-		ret = 0;
+		/* Tell the client what it got, as the stream may alter it */
+		if (s5p_mfc_dec_stream_known(ctx))
+			ret = vidioc_g_fmt(file, priv, f);
 		goto out;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		/* src_fmt is validated by call to vidioc_try_fmt */
@@ -937,7 +1037,12 @@ static int vidioc_g_selection(struct file *file, void *priv,
 		mfc_err("Can not get compose information\n");
 		return -EINVAL;
 	}
-	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_H264) {
+	/*
+	 * HEVC has a conformance window too: the MFC v15 gives the coded size
+	 * (856x480 for an 854x480 stream) and the crop, as for H.264.
+	 */
+	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_H264 ||
+	    (IS_MFCV15(dev) && ctx->src_fmt->fourcc == V4L2_PIX_FMT_HEVC)) {
 		left = s5p_mfc_hw_call(dev->mfc_ops, get_crop_info_h, ctx);
 		right = left >> S5P_FIMV_SHARED_CROP_RIGHT_SHIFT;
 		left = left & S5P_FIMV_SHARED_CROP_LEFT_MASK;
@@ -946,7 +1051,7 @@ static int vidioc_g_selection(struct file *file, void *priv,
 		top = top & S5P_FIMV_SHARED_CROP_TOP_MASK;
 		width = ctx->img_width - left - right;
 		height = ctx->img_height - top - bottom;
-		mfc_debug(2, "Composing info [h264]: l=%d t=%d w=%d h=%d (r=%d b=%d fw=%d fh=%d\n",
+		mfc_debug(2, "Composing info [crop]: l=%d t=%d w=%d h=%d (r=%d b=%d fw=%d fh=%d\n",
 			  left, top, s->r.width, s->r.height, right, bottom,
 			  ctx->buf_width, ctx->buf_height);
 	} else {
@@ -1013,13 +1118,19 @@ static int vidioc_decoder_cmd(struct file *file, void *priv,
 		if (cmd->flags != 0)
 			return -EINVAL;
 
-		/* After a drain: decode again from the next buffers */
+		/*
+		 * After a drain: decode again from the next buffers. The LAST
+		 * buffer's mark goes at every START, as in v4l2-mem2mem's
+		 * helper: a client that restarted OUTPUT after the drain (as
+		 * FFmpeg does to flush) gets here in another state, and
+		 * every CAPTURE DQBUF would fail with EPIPE.
+		 */
 		spin_lock_irqsave(&dev->irqlock, flags);
+		ctx->last_pending = false;
+		vb2_clear_last_buffer_dequeued(&ctx->vq_dst);
 		if (ctx->state == MFCINST_FINISHING ||
 		    ctx->state == MFCINST_FINISHED) {
 			ctx->state = MFCINST_RUNNING;
-			ctx->last_pending = false;
-			vb2_clear_last_buffer_dequeued(&ctx->vq_dst);
 			if (s5p_mfc_ctx_ready(ctx))
 				set_work_bit_irqsave(ctx);
 		}
@@ -1437,10 +1548,45 @@ int s5p_mfc_dec_ctrls_setup(struct s5p_mfc_ctx *ctx)
 	struct v4l2_ctrl_config cfg;
 	int i;
 
-	v4l2_ctrl_handler_init(&ctx->ctrl_handler, NUM_CTRLS);
+	v4l2_ctrl_handler_init(&ctx->ctrl_handler, NUM_CTRLS + 3);
 	if (ctx->ctrl_handler.error) {
 		mfc_err("v4l2_ctrl_handler_init failed\n");
 		return ctx->ctrl_handler.error;
+	}
+
+	/*
+	 * The profiles the MFC v15 decodes, for clients that ask before they
+	 * try (Chromium takes VP9 profile 2 only from a decoder that lists
+	 * it; FFmpeg with LibreELEC's patch skips the decoder for an H.264
+	 * profile that is not listed). 10 bit: HEVC Main 10 and VP9 profile
+	 * 2, not H.264 High 10, which the firmware refuses.
+	 */
+	if (IS_MFCV15(ctx->dev)) {
+		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, NULL,
+			V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+			V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH,
+			~(BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
+			  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) |
+			  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_MAIN) |
+			  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH) |
+			  BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)),
+			V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, NULL,
+			V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+			V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+			~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
+			  BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
+			V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, NULL,
+			V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+			V4L2_MPEG_VIDEO_VP9_PROFILE_2,
+			~(BIT(V4L2_MPEG_VIDEO_VP9_PROFILE_0) |
+			  BIT(V4L2_MPEG_VIDEO_VP9_PROFILE_2)),
+			V4L2_MPEG_VIDEO_VP9_PROFILE_0);
+		if (ctx->ctrl_handler.error) {
+			mfc_err("Adding the profile controls failed\n");
+			return ctx->ctrl_handler.error;
+		}
 	}
 
 	for (i = 0; i < NUM_CTRLS; i++) {

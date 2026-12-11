@@ -31,6 +31,28 @@
 #define S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_MASK_V15	(0x3 << 7)
 #define S5P_FIMV_D_INIT_BUF_OPT_STRIDE_ALIGN_SET_V15	(0x2 << 7)
 
+/*
+ * 10 bit decoding (HEVC Main 10, VP9 profile 2). PIXEL_FORMAT bits 5:4 pick
+ * how 10 bit frames are written: 1 = P010 (16 bit samples, the value in the
+ * upper 10 bits), 0 = "8+2": each plane as 8 bit samples (the upper 8 bits)
+ * followed, in the same buffer, by a plane holding the lower 2 bits.
+ */
+#define S5P_FIMV_PIXEL_FORMAT_MEM_TYPE_P010_V15	(0x1 << 4)
+#define S5P_FIMV_D_MIN_FIRST_PLANE_DPB_SIZE_V15	0xF0F4
+#define S5P_FIMV_D_MIN_SECOND_PLANE_DPB_SIZE_V15	0xF0F8
+#define S5P_FIMV_D_MIN_FIRST_PLANE_2BIT_DPB_SIZE_V15	0xF10C
+#define S5P_FIMV_D_MIN_SECOND_PLANE_2BIT_DPB_SIZE_V15	0xF110
+#define S5P_FIMV_D_FIRST_PLANE_2BIT_DPB_SIZE_V15	0xF578
+#define S5P_FIMV_D_SECOND_PLANE_2BIT_DPB_SIZE_V15	0xF57C
+#define S5P_FIMV_D_FIRST_PLANE_2BIT_DPB_STRIDE_SIZE_V15	0xF580
+#define S5P_FIMV_D_SECOND_PLANE_2BIT_DPB_STRIDE_SIZE_V15	0xF584
+#define S5P_FIMV_D_DECODED_PICTURE_PROFILE_V15	0xF660
+#define S5P_FIMV_D_BIT_DEPTH_LUMA_MINUS8_SHIFT_V15	16
+#define S5P_FIMV_D_BIT_DEPTH_CHROMA_MINUS8_SHIFT_V15	19
+#define S5P_FIMV_D_BIT_DEPTH_MINUS8_MASK_V15	0x7
+/* What the firmware wants after each plane of a 10 bit frame (Google: 256) */
+#define S5P_FIMV_D_10BIT_PLANE_EXTRA_V15	256
+
 /* MFCv15 variant defines */
 #define MFC_VERSION_V15			0xF0
 #define MFC_HW_VERSION_V15		0x15060000

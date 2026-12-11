@@ -90,6 +90,12 @@ struct s5p_mfc_regs {
 	void __iomem *d_metadata_buffer_addr;
 	void __iomem *d_metadata_buffer_size;
 	void __iomem *d_nal_start_options;/* v7 and v8 */
+	void __iomem *d_min_first_plane_2bit_dpb_size;/* v15 */
+	void __iomem *d_min_second_plane_2bit_dpb_size;/* v15 */
+	void __iomem *d_first_plane_2bit_dpb_size;/* v15 */
+	void __iomem *d_second_plane_2bit_dpb_size;/* v15 */
+	void __iomem *d_first_plane_2bit_dpb_stride_size;/* v15 */
+	void __iomem *d_second_plane_2bit_dpb_stride_size;/* v15 */
 	void __iomem *d_cpb_buffer_addr;
 	void __iomem *d_cpb_buffer_size;
 	void __iomem *d_available_dpb_flag_upper;
@@ -324,6 +330,7 @@ struct s5p_mfc_hw_ops {
 	unsigned int (*get_crop_info_v)(struct s5p_mfc_ctx *ctx);
 	int (*get_min_scratch_buf_size)(struct s5p_mfc_dev *dev);
 	int (*get_e_min_scratch_buf_size)(struct s5p_mfc_dev *dev);
+	int (*get_dec_is_10bit)(struct s5p_mfc_dev *dev);
 };
 
 void s5p_mfc_init_hw_ops(struct s5p_mfc_dev *dev);
