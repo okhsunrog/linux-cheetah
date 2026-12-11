@@ -2942,6 +2942,40 @@ static unsigned int vdm_ready_timeout(u32 vdm_hdr)
 	return timeout;
 }
 
+/*
+ * The partner answered a discovery command with Not_Supported, or Discover SVIDs or
+ * Modes not at all: it has nothing more to tell, so discovery ends here, as it does when the command cannot be
+ * sent. Left in progress, discovery would send the same command again on every return
+ * to the ready state, i.e. after every PPS request (a PD 2.0 power bank that ignores
+ * Discover SVIDs got it 94 times in 40 s), and a request sent before the partner's
+ * answer then takes that answer for its own.
+ */
+static void tcpm_vdm_discovery_end(struct tcpm_port *port, bool answered)
+{
+	const char *why = answered ? "not supported" : "unanswered";
+
+	if (port->tx_sop_type != TCPC_TX_SOP ||
+	    port->vdm_discovery_state == VDM_DISCOVERY_COMPLETE)
+		return;
+
+	/* The command itself is gone (vdo_data[0] is cleared once sent): its AMS says */
+	switch (port->ams) {
+	case DISCOVER_SVIDS:
+	case DISCOVER_MODES:
+		tcpm_register_partner_altmodes(port);
+		fallthrough;
+	case DISCOVER_IDENTITY:
+		/* A partner slow to start may answer Discover Identity later */
+		if (!answered && port->ams == DISCOVER_IDENTITY)
+			break;
+		tcpm_log(port, "%s %s: discovery done", tcpm_ams_str[port->ams], why);
+		tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
+		break;
+	default:
+		break;
+	}
+}
+
 static void vdm_run_state_machine(struct tcpm_port *port)
 {
 	struct pd_message msg;
@@ -3021,6 +3055,7 @@ static void vdm_run_state_machine(struct tcpm_port *port)
 		break;
 	case VDM_STATE_BUSY:
 		port->vdm_state = VDM_STATE_ERR_TMOUT;
+		tcpm_vdm_discovery_end(port, false);
 		if (port->ams != NONE_AMS)
 			tcpm_ams_finish(port);
 		break;
@@ -3892,6 +3927,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SRC_READY:
 		case SNK_READY:
 			if (port->vdm_state > VDM_STATE_READY) {
+				if (rx_sop_type == TCPC_TX_SOP)
+					tcpm_vdm_discovery_end(port, true);
 				port->vdm_state = VDM_STATE_DONE;
 				if (tcpm_vdm_ams(port))
 					tcpm_ams_finish(port);
