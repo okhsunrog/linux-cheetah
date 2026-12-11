@@ -40,6 +40,7 @@ struct sec_pmic_acpm_platform_data {
 	const struct regmap_config *regmap_cfg_rtc;
 	const struct regmap_config *regmap_cfg_meter;
 	const struct regmap_config *regmap_cfg_gpio;
+	const struct regmap_config *regmap_cfg_mt_trim;
 
 	/* No interrupt line is wired up for this PMIC (yet). */
 	bool no_irq;
@@ -482,7 +483,7 @@ static const struct regmap_config s2mpg12_regmap_config_meter = {
 };
 
 /*
- * S2MPG13 (gs201 sub-PMIC): only its LDOs and GPIOs so far. The common block
+ * S2MPG13 (gs201 sub-PMIC): its LDOs, GPIOs and NTC ADC. The common block
  * is read only. In the PM block only the LDO control registers can be
  * written, and in the GPIO block only the per-pin control registers. The
  * interrupt status registers (clear on read) are never read, so nothing here
@@ -563,6 +564,68 @@ static const struct regmap_config s2mpg13_regmap_config_gpio = {
 	.max_register = S2MPG13_GPIO_7_MONSEL,
 	.wr_table = &s2mpg13_gpio_wr_table,
 	.rd_table = &s2mpg13_gpio_rd_table,
+	.cache_type = REGCACHE_NONE,
+};
+
+/*
+ * The NTC part of the meter block, for the thermistor ADC: CTRL1 (meter
+ * enable and NTC sample rate), CTRL3 (channel enables), the per-channel
+ * warning and fault thresholds, and the channels' data. INT1-INT4 clear
+ * on read and stay unreadable; the power meter's registers in between
+ * stay out of reach.
+ */
+static const struct regmap_range s2mpg13_meter_rd_registers[] = {
+	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_CTRL3),
+	regmap_reg_range(S2MPG13_METER_NTC_OT_WARN0, S2MPG13_METER_NTC_UT_WARN7),
+	regmap_reg_range(S2MPG13_METER_LPF_DATA_NTC0_1, S2MPG13_METER_LPF_DATA_NTC7_2),
+};
+
+static const struct regmap_range s2mpg13_meter_wr_registers[] = {
+	regmap_reg_range(S2MPG13_METER_CTRL1, S2MPG13_METER_CTRL1),
+	regmap_reg_range(S2MPG13_METER_CTRL3, S2MPG13_METER_CTRL3),
+	regmap_reg_range(S2MPG13_METER_NTC_OT_WARN0, S2MPG13_METER_NTC_UT_WARN7),
+};
+
+static const struct regmap_access_table s2mpg13_meter_rd_table = {
+	.yes_ranges = s2mpg13_meter_rd_registers,
+	.n_yes_ranges = ARRAY_SIZE(s2mpg13_meter_rd_registers),
+};
+
+static const struct regmap_access_table s2mpg13_meter_wr_table = {
+	.yes_ranges = s2mpg13_meter_wr_registers,
+	.n_yes_ranges = ARRAY_SIZE(s2mpg13_meter_wr_registers),
+};
+
+static const struct regmap_config s2mpg13_regmap_config_meter = {
+	.name = "meter",
+	.reg_bits = ACPM_ADDR_BITS,
+	.val_bits = 8,
+	.max_register = S2MPG13_METER_LPF_DATA_NTC7_2,
+	.wr_table = &s2mpg13_meter_wr_table,
+	.rd_table = &s2mpg13_meter_rd_table,
+	.cache_type = REGCACHE_NONE,
+};
+
+/*
+ * Of the MT_TRIM block, only the register Google's driver toggles to
+ * restart the NTC engine when the channel enables change.
+ */
+static const struct regmap_range s2mpg13_mt_trim_registers[] = {
+	regmap_reg_range(S2MPG13_MT_TRIM_COMMON2, S2MPG13_MT_TRIM_COMMON2),
+};
+
+static const struct regmap_access_table s2mpg13_mt_trim_table = {
+	.yes_ranges = s2mpg13_mt_trim_registers,
+	.n_yes_ranges = ARRAY_SIZE(s2mpg13_mt_trim_registers),
+};
+
+static const struct regmap_config s2mpg13_regmap_config_mt_trim = {
+	.name = "mt_trim",
+	.reg_bits = ACPM_ADDR_BITS,
+	.val_bits = 8,
+	.max_register = S2MPG13_MT_TRIM_COMMON2,
+	.wr_table = &s2mpg13_mt_trim_table,
+	.rd_table = &s2mpg13_mt_trim_table,
 	.cache_type = REGCACHE_NONE,
 };
 
@@ -742,6 +805,7 @@ enum sec_pmic_acpm_accesstype {
 	SEC_PMIC_ACPM_ACCESSTYPE_METER = 0x0a,
 	SEC_PMIC_ACPM_ACCESSTYPE_WLWP = 0x0b,
 	SEC_PMIC_ACPM_ACCESSTYPE_GPIO = 0x0c,
+	SEC_PMIC_ACPM_ACCESSTYPE_MT_TRIM = 0x0e,
 	SEC_PMIC_ACPM_ACCESSTYPE_TRIM = 0x0f,
 };
 
@@ -909,6 +973,14 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
 			return PTR_ERR(regmap);
 	}
 
+	if (pdata->regmap_cfg_mt_trim) {
+		regmap = sec_pmic_acpm_regmap_init(dev, shared_ctx,
+						   SEC_PMIC_ACPM_ACCESSTYPE_MT_TRIM,
+						   pdata->regmap_cfg_mt_trim, true);
+		if (IS_ERR(regmap))
+			return PTR_ERR(regmap);
+	}
+
 	ret = sec_pmic_probe(dev, pdata->device_type, irq, regmap_pmic, NULL);
 	if (ret)
 		return ret;
@@ -959,7 +1031,9 @@ static const struct sec_pmic_acpm_platform_data s2mpg13_data = {
 	.speedy_channel = 1,
 	.regmap_cfg_common = &s2mpg13_regmap_config_common,
 	.regmap_cfg_pmic = &s2mpg13_regmap_config_pmic,
+	.regmap_cfg_meter = &s2mpg13_regmap_config_meter,
 	.regmap_cfg_gpio = &s2mpg13_regmap_config_gpio,
+	.regmap_cfg_mt_trim = &s2mpg13_regmap_config_mt_trim,
 	.no_irq = true,
 };
 
