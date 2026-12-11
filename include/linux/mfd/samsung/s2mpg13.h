@@ -3,7 +3,8 @@
  * Copyright 2015 Samsung Electronics
  *
  * Registers of the Samsung S2MPG13 PMIC, the sub-PMIC used with Google's
- * gs201 SoC. Only what the LDO regulators and the GPIOs need so far.
+ * gs201 SoC. Only what the LDO regulators, the GPIOs and the NTC ADC need
+ * so far.
  */
 
 #ifndef __LINUX_MFD_S2MPG13_H
@@ -92,6 +93,37 @@ enum s2mpg13_gpio_reg {
 };
 
 #define S2MPG13_GPIO_NUM		8
+
+/*
+ * Meter registers (type 0x00a): the NTC part only. INT1-INT4 (0x00-0x03)
+ * clear on read.
+ */
+enum s2mpg13_meter_reg {
+	S2MPG13_METER_INT1,
+	S2MPG13_METER_INT2,
+	S2MPG13_METER_INT3,
+	S2MPG13_METER_INT4,
+	S2MPG13_METER_CTRL1 = 0x08,
+	S2MPG13_METER_CTRL2,
+	S2MPG13_METER_CTRL3,
+	S2MPG13_METER_NTC_OT_WARN0 = 0x3d,
+	S2MPG13_METER_NTC_OT_FAULT0 = 0x45,
+	S2MPG13_METER_NTC_UT_WARN0 = 0x4d,
+	S2MPG13_METER_NTC_UT_WARN7 = 0x54,
+	S2MPG13_METER_LPF_DATA_NTC0_1 = 0xd4,
+	S2MPG13_METER_LPF_DATA_NTC7_2 = 0xe3,
+};
+
+/* S2MPG13_METER_CTRL1 */
+#define S2MPG13_METER_CTRL1_METER_EN	BIT(0)
+#define S2MPG13_METER_CTRL1_NTC_SAMP	GENMASK(7, 5)
+#define S2MPG13_NTC_SAMP_0P15625HZ	1
+
+#define S2MPG13_NTC_NUM			8
+
+/* MT_TRIM registers (type 0x00e): the one that restarts the NTC engine */
+#define S2MPG13_MT_TRIM_COMMON2		0x34
+#define S2MPG13_MT_TRIM_COMMON2_NTC	BIT(7)
 
 /* S2MPG13_GPIO_n_SET */
 #define S2MPG13_GPIO_SET_MODE		GENMASK(1, 0)	/* remote control source */
