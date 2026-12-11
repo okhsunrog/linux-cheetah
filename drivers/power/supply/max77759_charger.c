@@ -44,19 +44,31 @@ MODULE_PARM_DESC(default_ilim_ua,
 /*
  * Battery temperature guard: the step-charging policy of the stock phone
  * (Google's google,battery node on gs201 phones: chg-temp-limits,
- * chg-cv-limits, chg-cc-limits). Off by default.
+ * chg-cv-limits, chg-cc-limits; the tier switching of msc_logic() in
+ * google_battery.c). Off by default.
+ *
+ * Tier j charges at its current up to guard_cv_mv[j] as the float voltage,
+ * so the charger tapers there; the next tier (higher float, lower current)
+ * comes once the voltage is at the tier's and the battery current has been
+ * under the next tier's for GUARD_SWITCH_CNT readings. Not charging (no
+ * source, or the load above it), the tier follows the voltage again.
  */
 static bool temp_guard;
 module_param(temp_guard, bool, 0644);
 MODULE_PARM_DESC(temp_guard,
-		 "Limit charging by battery temperature as the stock phone does: no charge below 0 or from 55 C, lower float voltage and current outside 10-46 C. Reads the battery power supply named by guard_psy every 30 s. Default off.");
+		 "Step charging and battery temperature limits as the stock phone does: float voltage and current per voltage tier (4.2/4.3/4.45 V) and temperature band, no charge below 0 or from 55 C. Reads the battery power supply named by guard_psy every 30 s (10 s while tapering). Default off.");
 
 static char guard_psy[32] = "max170xx_battery";
 module_param_string(guard_psy, guard_psy, sizeof(guard_psy), 0444);
 MODULE_PARM_DESC(guard_psy, "Battery power supply whose temp and voltage_now the guard reads");
 
 #define GUARD_PERIOD_MS			30000
+#define GUARD_TAPER_MS			10000	/* at a tier's voltage, charging */
 #define GUARD_RETRY_MS			2000	/* while there is no reading */
+#define GUARD_SWITCH_CNT		3	/* stock: cv-tier-switch-cnt */
+#define GUARD_CV_RANGE_UV		100000	/* at the tier: the gauge reads
+						 * below the chargers' sense */
+#define GUARD_CHARGING_UA		50000	/* less is not charging */
 #define GUARD_HYST_DECIC		20	/* 2.0 C into a band before relaxing */
 #define GUARD_NBANDS			6
 #define GUARD_NTIERS			3
@@ -66,7 +78,7 @@ static const int guard_temp_decic[GUARD_NBANDS + 1] = {
 	0, 100, 200, 420, 460, 480, 550
 };
 
-/* Tier j charges up to guard_cv_mv[j] */
+/* Tier j charges with guard_cv_mv[j] as the float voltage */
 static const u32 guard_cv_mv[GUARD_NTIERS] = { 4200, 4300, 4450 };
 
 /* Charge current per band and tier, in percent of the design capacity */
@@ -144,12 +156,14 @@ struct max77759_charger {
 	int guard_band;		/* -1: charging inhibited */
 	bool guard_no_reading;	/* inhibited for want of a reading */
 	int guard_tier;
+	int guard_switch_cnt;	/* readings under the next tier's current */
 	u32 fv_max_mv;		/* limits from the battery description */
 	u32 cc_max_ua;
 	u32 design_uah;
 	/* What the guard lets the battery take now, for a direct charger */
 	u32 guard_cc_ua;	/* 0: nothing (inhibited, or no guard) */
 	u32 guard_fv_mv;
+	u32 guard_fv_top_mv;	/* the last tier's, 0: no guard */
 
 	/* Battery droop: the CPUs lose their boost frequencies for a while */
 	struct freq_qos_request *droop_reqs;	/* one per possible CPU */
@@ -474,7 +488,14 @@ static int max77759_charger_get_property(struct power_supply *psy,
 		ret = get_fast_charge_current(chg);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
-		ret = get_float_voltage(chg);
+		/*
+		 * With the guard on, the float voltage of its last tier in this
+		 * band: what the battery may be charged to in the end. A direct
+		 * charger tells from it whether a taper is the end of the charge
+		 * or the end of a tier.
+		 */
+		ret = READ_ONCE(chg->guard_fv_top_mv);
+		ret = ret ? ret * 1000 : get_float_voltage(chg);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = get_input_current_limit(chg);
@@ -1055,7 +1076,7 @@ static int guard_top_tier(int band)
 	return t;
 }
 
-static int guard_read(int *decic, int *uv)
+static int guard_read(int *decic, int *uv, int *ua)
 {
 	union power_supply_propval val;
 	struct power_supply *psy;
@@ -1071,6 +1092,12 @@ static int guard_read(int *decic, int *uv)
 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 						&val);
 		*uv = val.intval;
+	}
+	if (!ret) {
+		/* Positive while charging (max17042_battery) */
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW,
+						&val);
+		*ua = val.intval;
 	}
 	power_supply_put(psy);
 
@@ -1097,6 +1124,7 @@ static void guard_release(struct max77759_charger *chg)
 	chg->guard_active = false;
 	chg->guard_band = -2;
 	WRITE_ONCE(chg->guard_cc_ua, 0);
+	WRITE_ONCE(chg->guard_fv_top_mv, 0);
 	dev_info(chg->dev, "temperature guard off\n");
 }
 
@@ -1104,7 +1132,7 @@ static void guard_work_item(struct work_struct *work)
 {
 	struct max77759_charger *chg =
 		container_of(work, struct max77759_charger, guard_work.work);
-	int decic = 0, uv = 0, band, tier;
+	int decic = 0, uv = 0, ua = 0, band, tier, top;
 	unsigned int next_ms = GUARD_PERIOD_MS;
 	bool read_ok;
 	u32 fv, cc;
@@ -1127,7 +1155,7 @@ static void guard_work_item(struct work_struct *work)
 	 * still starting (it answers once its model load is done), so look
 	 * again soon instead of a guard period later.
 	 */
-	read_ok = !guard_read(&decic, &uv);
+	read_ok = !guard_read(&decic, &uv, &ua);
 	WRITE_ONCE(chg->guard_no_reading, !read_ok);
 	if (!read_ok)
 		next_ms = GUARD_RETRY_MS;
@@ -1147,15 +1175,32 @@ static void guard_work_item(struct work_struct *work)
 		goto out;
 	}
 
-	/* Tiers only rise within a band, as the voltage does while charging */
-	if (band != chg->guard_band)
-		chg->guard_tier = 0;
+	top = guard_top_tier(band);
 	tier = chg->guard_tier;
-	while (tier < GUARD_NTIERS - 1 && uv >= guard_cv_mv[tier] * 1000)
-		tier++;
-	tier = min(tier, guard_top_tier(band));
+	if (band != chg->guard_band || ua < GUARD_CHARGING_UA) {
+		/* New band, or not charging: the tier of the voltage */
+		tier = 0;
+		while (tier < top && uv >= guard_cv_mv[tier] * 1000)
+			tier++;
+		chg->guard_switch_cnt = 0;
+	} else if (tier < top &&
+		   uv >= guard_cv_mv[tier] * 1000 - GUARD_CV_RANGE_UV) {
+		/* Tapering at the tier's voltage: next tier once under its current */
+		u32 next_ua = div_u64((u64)chg->design_uah *
+				      guard_cc_pct[band][tier + 1], 100);
 
-	fv = min(guard_cv_mv[guard_top_tier(band)], chg->fv_max_mv);
+		if (ua > next_ua)
+			chg->guard_switch_cnt = 0;
+		else if (++chg->guard_switch_cnt >= GUARD_SWITCH_CNT) {
+			tier++;
+			chg->guard_switch_cnt = 0;
+		}
+		next_ms = GUARD_TAPER_MS;
+	}
+	tier = min(tier, top);
+
+	fv = min(guard_cv_mv[tier], chg->fv_max_mv);
+	WRITE_ONCE(chg->guard_fv_top_mv, min(guard_cv_mv[top], chg->fv_max_mv));
 	cc = div_u64((u64)chg->design_uah * guard_cc_pct[band][tier], 100);
 	WRITE_ONCE(chg->guard_fv_mv, fv);
 	WRITE_ONCE(chg->guard_cc_ua, cc);
@@ -1163,9 +1208,9 @@ static void guard_work_item(struct work_struct *work)
 
 	if (band != chg->guard_band || tier != chg->guard_tier)
 		dev_info(chg->dev,
-			 "battery %s%d.%d C, %d mV: band %d-%d C, float %u mV, charge %u uA\n",
+			 "battery %s%d.%d C, %d mV, %d mA: band %d-%d C, float %u mV, charge %u uA\n",
 			 decic < 0 ? "-" : "", abs(decic) / 10, abs(decic) % 10,
-			 uv / 1000,
+			 uv / 1000, ua / 1000,
 			 guard_temp_decic[band] / 10, guard_temp_decic[band + 1] / 10,
 			 fv, cc);
 
