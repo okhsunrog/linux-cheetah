@@ -707,6 +707,56 @@ static int vidioc_querybuf(struct file *file, void *priv,
 	return ret;
 }
 
+/*
+ * Tell the client about a resolution change in the stream, once the new
+ * sequence header is parsed: the source change event, then an empty CAPTURE
+ * buffer marked LAST (dev-decoder.rst, "Dynamic resolution change").
+ *
+ * The event waits until the client has dequeued the frames of the old
+ * resolution. The interface would have it sent as soon as the change is
+ * found, but clients (FFmpeg) stop the CAPTURE queue at once when they see
+ * it and lose the frames they have not dequeued yet; the client learns
+ * nothing later this way, as the event still comes before the LAST buffer.
+ *
+ * Called with dev->irqlock held.
+ */
+void s5p_mfc_dec_res_change_notify(struct s5p_mfc_ctx *ctx)
+{
+	static const struct v4l2_event ev_src_ch = {
+		.type = V4L2_EVENT_SOURCE_CHANGE,
+		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+	};
+	struct s5p_mfc_buf *dst_buf;
+	unsigned long flags;
+	unsigned int i;
+	bool empty;
+
+	if (ctx->res_change == MFC_RES_CHANGE_EVENT) {
+		spin_lock_irqsave(&ctx->vq_dst.done_lock, flags);
+		empty = list_empty(&ctx->vq_dst.done_list);
+		spin_unlock_irqrestore(&ctx->vq_dst.done_lock, flags);
+		if (!empty)
+			return;
+		v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+		ctx->res_change = MFC_RES_CHANGE_LAST;
+	}
+	if (ctx->res_change != MFC_RES_CHANGE_LAST ||
+	    list_empty(&ctx->dst_queue))
+		return;
+
+	dst_buf = list_first_entry(&ctx->dst_queue, struct s5p_mfc_buf, list);
+	list_del(&dst_buf->list);
+	ctx->dst_queue_cnt--;
+	for (i = 0; i < dst_buf->b->vb2_buf.num_planes; i++)
+		vb2_set_plane_payload(&dst_buf->b->vb2_buf, i, 0);
+	dst_buf->b->sequence = ++ctx->sequence;
+	dst_buf->b->field = V4L2_FIELD_NONE;
+	dst_buf->b->flags |= V4L2_BUF_FLAG_LAST;
+	clear_bit(dst_buf->b->vb2_buf.index, &ctx->dec_dst_flag);
+	vb2_buffer_done(&dst_buf->b->vb2_buf, VB2_BUF_STATE_DONE);
+	ctx->res_change = MFC_RES_CHANGE_NONE;
+}
+
 /* Queue a buffer */
 static int vidioc_qbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
 {
@@ -730,6 +780,7 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
 		.type = V4L2_EVENT_EOS
 	};
 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+	unsigned long flags;
 	int ret;
 
 	if (ctx->state == MFCINST_ERROR) {
@@ -744,6 +795,13 @@ static int vidioc_dqbuf(struct file *file, void *priv, struct v4l2_buffer *buf)
 		ret = vb2_dqbuf(&ctx->vq_dst, buf, file->f_flags & O_NONBLOCK);
 		if (ret)
 			return ret;
+
+		/* That may have been the last frame before a new resolution */
+		if (ctx->res_change != MFC_RES_CHANGE_NONE) {
+			spin_lock_irqsave(&ctx->dev->irqlock, flags);
+			s5p_mfc_dec_res_change_notify(ctx);
+			spin_unlock_irqrestore(&ctx->dev->irqlock, flags);
+		}
 
 		if (ctx->state == MFCINST_FINISHED &&
 		    (ctx->dst_bufs[buf->index].flags & MFC_BUF_FLAG_EOS))
@@ -1267,6 +1325,22 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
 		INIT_LIST_HEAD(&ctx->dst_queue);
 		ctx->dst_queue_cnt = 0;
+		/*
+		 * A client that stops CAPTURE has no frames left to take: a
+		 * resolution change event that waited for them goes out now,
+		 * and there is no queue to mark a LAST buffer in.
+		 */
+		if (ctx->res_change == MFC_RES_CHANGE_EVENT) {
+			static const struct v4l2_event ev_src_ch = {
+				.type = V4L2_EVENT_SOURCE_CHANGE,
+				.u.src_change.changes =
+					V4L2_EVENT_SRC_CH_RESOLUTION,
+			};
+
+			v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+		}
+		if (ctx->res_change != MFC_RES_CHANGE_PARSE)
+			ctx->res_change = MFC_RES_CHANGE_NONE;
 		ctx->dpb_flush_flag = 1;
 		ctx->dec_dst_flag = 0;
 		ctx->dpb_used = 0;
@@ -1284,6 +1358,12 @@ static void s5p_mfc_stop_streaming(struct vb2_queue *q)
 		s5p_mfc_cleanup_queue(&ctx->src_queue, &ctx->vq_src);
 		INIT_LIST_HEAD(&ctx->src_queue);
 		ctx->src_queue_cnt = 0;
+		/*
+		 * The buffer being decoded may not have been used up (more
+		 * than one frame in it): the next one starts at its start.
+		 */
+		ctx->consumed_stream = 0;
+		ctx->after_packed_pb = 0;
 	}
 	if (aborted)
 		ctx->state = MFCINST_RUNNING;
@@ -1301,19 +1381,22 @@ static void s5p_mfc_buf_queue(struct vb2_buffer *vb)
 
 	if (vq->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		mfc_buf = &ctx->src_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		/* EOS: a drain may have ended with this buffer the last time */
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		spin_lock_irqsave(&dev->irqlock, flags);
 		list_add_tail(&mfc_buf->list, &ctx->src_queue);
 		ctx->src_queue_cnt++;
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		mfc_buf = &ctx->dst_bufs[vb->index];
-		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+		mfc_buf->flags &= ~(MFC_BUF_FLAG_USED | MFC_BUF_FLAG_EOS);
 		/* Mark destination as available for use by MFC */
 		spin_lock_irqsave(&dev->irqlock, flags);
 		set_bit(vb->index, &ctx->dec_dst_flag);
 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
 		ctx->dst_queue_cnt++;
+		/* The LAST buffer of a resolution change waited for this one */
+		s5p_mfc_dec_res_change_notify(ctx);
 		spin_unlock_irqrestore(&dev->irqlock, flags);
 	} else {
 		mfc_err("Unsupported buffer type (%d)\n", vq->type);

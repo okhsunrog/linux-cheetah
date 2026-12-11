@@ -145,6 +145,21 @@ enum s5p_mfc_inst_state {
 };
 
 /*
+ * enum s5p_mfc_res_change - telling the client about a resolution change
+ *
+ * The frames of the old resolution are out and the firmware parses the new
+ * sequence header (PARSE); then the client gets the source change event, once
+ * it has dequeued those frames (EVENT), and after the event an empty CAPTURE
+ * buffer with V4L2_BUF_FLAG_LAST (LAST).
+ */
+enum s5p_mfc_res_change {
+	MFC_RES_CHANGE_NONE = 0,
+	MFC_RES_CHANGE_PARSE,
+	MFC_RES_CHANGE_EVENT,
+	MFC_RES_CHANGE_LAST,
+};
+
+/*
  * enum s5p_mfc_queue_state - The state of buffer queue.
  */
 enum s5p_mfc_queue_state {
@@ -578,6 +593,8 @@ struct s5p_mfc_codec_ops {
  * @state:		state of the context
  * @last_pending:	the encoder drained with no capture buffer queued: the
  *			next one is returned empty with V4L2_BUF_FLAG_LAST
+ * @res_change:		how far the decoder is in telling the client about a
+ *			resolution change in the stream
  * @inst_no:		number of hw instance associated with the context
  * @img_width:		width of the image that is decoded or encoded
  * @img_height:		height of the image that is decoded or encoded
@@ -668,6 +685,7 @@ struct s5p_mfc_ctx {
 	enum s5p_mfc_inst_type type;
 	enum s5p_mfc_inst_state state;
 	bool last_pending;
+	enum s5p_mfc_res_change res_change;
 	int inst_no;
 
 	/* Image parameters */

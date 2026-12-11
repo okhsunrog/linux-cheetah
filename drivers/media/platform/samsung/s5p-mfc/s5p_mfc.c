@@ -230,7 +230,12 @@ static void s5p_mfc_handle_frame_all_extracted(struct s5p_mfc_ctx *ctx)
 
 	ctx->state = MFCINST_FINISHED;
 	ctx->sequence++;
-	while (!list_empty(&ctx->dst_queue)) {
+	/*
+	 * One empty buffer marked LAST ends the drain. The others stay
+	 * queued: they would each be one more LAST buffer for the client to
+	 * find after V4L2_DEC_CMD_START, and decoding goes on with them.
+	 */
+	if (!list_empty(&ctx->dst_queue)) {
 		dst_buf = list_entry(ctx->dst_queue.next,
 				     struct s5p_mfc_buf, list);
 		mfc_debug(2, "Cleaning up buffer: %d\n",
@@ -411,17 +416,20 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 	/* All frames remaining in the buffer have been extracted  */
 	if (dst_frame_status == S5P_FIMV_DEC_STATUS_DECODING_EMPTY) {
 		if (ctx->state == MFCINST_RES_CHANGE_FLUSH) {
-			static const struct v4l2_event ev_src_ch = {
-				.type = V4L2_EVENT_SOURCE_CHANGE,
-				.u.src_change.changes =
-					V4L2_EVENT_SRC_CH_RESOLUTION,
-			};
-
-			s5p_mfc_handle_frame_all_extracted(ctx);
+			/*
+			 * The frames of the old resolution are out. Parse the
+			 * new sequence header (it is in the source buffer the
+			 * change was found in) before telling the client: the
+			 * source change event means that G_FMT and the others
+			 * give the new values, and the buffer marked LAST must
+			 * not come before the event (dev-decoder.rst, "Dynamic
+			 * resolution change"). See s5p_mfc_handle_seq_done().
+			 */
 			ctx->state = MFCINST_RES_CHANGE_END;
-			v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
-
-			goto leave_handle_frame;
+			ctx->res_change = MFC_RES_CHANGE_PARSE;
+			if (ctx->src_queue_cnt == 0)
+				clear_work_bit(ctx);
+			goto leave_res_change;
 		} else {
 			s5p_mfc_handle_frame_all_extracted(ctx);
 		}
@@ -466,10 +474,10 @@ static void s5p_mfc_handle_frame(struct s5p_mfc_ctx *ctx,
 						VB2_BUF_STATE_DONE);
 		}
 	}
-leave_handle_frame:
 	if ((ctx->src_queue_cnt == 0 && ctx->state != MFCINST_FINISHING)
 				    || ctx->dst_queue_cnt < ctx->pb_count)
 		clear_work_bit(ctx);
+leave_res_change:
 	s5p_mfc_hw_call(dev->mfc_ops, clear_int_flags, dev);
 	wake_up_ctx(ctx, reason, err);
 	WARN_ON(test_and_clear_bit(0, &dev->hw_lock) == 0);
@@ -602,9 +610,16 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 			 * The stateful decoder interface (dev-decoder.rst,
 			 * "Initialization"): the client learns the stream's
 			 * format from this event, not by calling G_FMT on
-			 * CAPTURE in a loop.
+			 * CAPTURE in a loop. After a resolution change in the
+			 * stream the event waits for the client to take the
+			 * frames of the old resolution.
 			 */
-			v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+			if (ctx->res_change == MFC_RES_CHANGE_PARSE) {
+				ctx->res_change = MFC_RES_CHANGE_EVENT;
+				s5p_mfc_dec_res_change_notify(ctx);
+			} else {
+				v4l2_event_queue_fh(&ctx->fh, &ev_src_ch);
+			}
 		}
 
 		/*
@@ -1113,9 +1128,13 @@ static __poll_t s5p_mfc_poll(struct file *file,
 	__poll_t rc = 0;
 	unsigned long flags;
 
-	mutex_lock(&dev->mfc_mutex);
 	src_q = &ctx->vq_src;
 	dst_q = &ctx->vq_dst;
+	/* An event is there to take whatever the queues are doing */
+	poll_wait(file, &ctx->fh.wait, wait);
+	if (v4l2_event_pending(&ctx->fh))
+		rc |= EPOLLPRI;
+	mutex_lock(&dev->mfc_mutex);
 	/*
 	 * There has to be at least one buffer queued on each queued_list, which
 	 * means either in driver already or waiting for driver to claim it
@@ -1123,16 +1142,13 @@ static __poll_t s5p_mfc_poll(struct file *file,
 	 */
 	if ((!vb2_is_streaming(src_q) || list_empty(&src_q->queued_list)) &&
 	    (!vb2_is_streaming(dst_q) || list_empty(&dst_q->queued_list))) {
-		rc = EPOLLERR;
+		rc |= EPOLLERR;
 		goto end;
 	}
 	mutex_unlock(&dev->mfc_mutex);
-	poll_wait(file, &ctx->fh.wait, wait);
 	poll_wait(file, &src_q->done_wq, wait);
 	poll_wait(file, &dst_q->done_wq, wait);
 	mutex_lock(&dev->mfc_mutex);
-	if (v4l2_event_pending(&ctx->fh))
-		rc |= EPOLLPRI;
 	spin_lock_irqsave(&src_q->done_lock, flags);
 	if (!list_empty(&src_q->done_list))
 		src_vb = list_first_entry(&src_q->done_list, struct vb2_buffer,
