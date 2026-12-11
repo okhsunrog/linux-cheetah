@@ -586,6 +586,10 @@ static void s5p_mfc_handle_seq_done(struct s5p_mfc_ctx *ctx,
 				dev);
 		ctx->img_height = s5p_mfc_hw_call(dev->mfc_ops, get_img_height,
 				dev);
+		ctx->is_10bit = dev->mfc_ops->get_dec_is_10bit &&
+				dev->mfc_ops->get_dec_is_10bit(dev);
+		/* The CAPTURE format follows the stream's bit depth */
+		s5p_mfc_dec_stream_fmt(ctx);
 
 		s5p_mfc_hw_call(dev->mfc_ops, dec_calc_dpb_size, ctx);
 
