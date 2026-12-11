@@ -397,14 +397,22 @@ static int pca9468_read_limits(struct pca9468_charger *pca)
 	return 0;
 }
 
-/* The main charger's thermal limit is on (any level) */
+/*
+ * The main charger holds the current back for now, not for the rest of the
+ * charge: its thermal limit is on (any level), or it holds charging
+ * (inhibit-charge: a charge limit or userspace). Either lifts again.
+ */
 static bool pca9468_throttled(struct pca9468_charger *pca)
 {
-	int level;
+	int level, behaviour;
 
-	return !pca9468_psy_get(pca->main,
-				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &level) &&
-	       level > 0;
+	if (!pca9468_psy_get(pca->main, POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+			     &level) && level > 0)
+		return true;
+
+	return !pca9468_psy_get(pca->main, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+				&behaviour) &&
+	       behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
 }
 
 /* Half the battery current, within the board's and the source's limits */
@@ -896,7 +904,7 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 
 		pca->finished = !ret && !throttled;
 		pca9468_stop(pca, ret ? "no limits from the main charger" :
-			     throttled ? "thermal limit under the minimum" :
+			     throttled ? "held back (thermal limit or charge hold)" :
 			     "the battery takes too little now");
 		return -ECANCELED;
 	}

@@ -167,8 +167,17 @@ struct max77759_charger {
 	bool awake;		/* holding the system awake: an input is there */
 	struct mutex lock; /* protects the state below */
 	enum max77759_chgr_mode mode;
-	bool inhibit;	/* charge suspended: guard_inhibit, or the thermal limit */
+	bool inhibit;	/* charge suspended: guard_inhibit, the thermal limit or a hold */
 	bool guard_inhibit;	/* charge suspended by the temperature guard */
+	/*
+	 * Charge thresholds (CHARGE_CONTROL_START/END_THRESHOLD, percent): at
+	 * the end threshold charging holds, the system running from the input,
+	 * until the battery is down to the start threshold. End 100: off.
+	 */
+	u8 limit_start;
+	u8 limit_end;
+	bool limit_hold;	/* held at the end threshold */
+	bool user_hold;		/* CHARGE_BEHAVIOUR inhibit-charge from userspace */
 	bool bypass;	/* another charger feeds the battery: buck and charger off */
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
@@ -505,6 +514,8 @@ static const enum power_supply_property max77759_charger_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static u32 therm_direct_cap(unsigned int level)
@@ -559,17 +570,32 @@ static int max77759_charger_get_property(struct power_supply *psy,
 	 * which a direct charger beside this one follows. 0 uA: none.
 	 */
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = min(READ_ONCE(chg->guard_cc_ua),
-			  therm_direct_cap(READ_ONCE(chg->therm_level)));
+		/* Nothing while a charge limit or userspace holds charging */
+		if (READ_ONCE(chg->limit_hold) || READ_ONCE(chg->user_hold))
+			ret = 0;
+		else
+			ret = min(READ_ONCE(chg->guard_cc_ua),
+				  therm_direct_cap(READ_ONCE(chg->therm_level)));
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		ret = READ_ONCE(chg->guard_fv_mv) * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
-		scoped_guard(mutex, &chg->lock)
-			ret = chg->bypass ?
-				POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE :
-				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		/* A hold first: a direct charger reads it as a pause */
+		scoped_guard(mutex, &chg->lock) {
+			if (chg->limit_hold || chg->user_hold)
+				ret = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+			else if (chg->bypass)
+				ret = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
+			else
+				ret = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		}
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		ret = READ_ONCE(chg->limit_start);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		ret = READ_ONCE(chg->limit_end);
 		break;
 	/* The thermal limit in force, whoever asked for it */
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
@@ -597,6 +623,8 @@ static void therm_set_level(struct max77759_charger *chg, bool user,
  * Pro) asks for this while it feeds the battery from the same input, as
  * Google's charging policy does (mode 0x0, "USB_DC").
  */
+static void charger_apply_limits(struct max77759_charger *chg);
+
 static int max77759_charger_set_property(struct power_supply *psy,
 					 enum power_supply_property psp,
 					 const union power_supply_propval *pval)
@@ -612,21 +640,54 @@ static int max77759_charger_set_property(struct power_supply *psy,
 		return 0;
 	}
 
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	    psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD) {
+		if (pval->intval < 0 || pval->intval > 100)
+			return -EINVAL;
+		scoped_guard(mutex, &chg->lock) {
+			if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+				chg->limit_end = pval->intval;
+			else
+				chg->limit_start = pval->intval;
+		}
+		/* The guard compares the battery with them now */
+		mod_delayed_work(system_wq, &chg->guard_work, 0);
+		return 0;
+	}
+
 	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
 		return -EINVAL;
 
+	guard(mutex)(&chg->lock);
+
+	/*
+	 * force-discharge and auto come from a direct charger taking the input
+	 * and giving it back; inhibit-charge holds charging (the system keeps
+	 * running from the input) until auto.
+	 */
 	switch (pval->intval) {
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		if (!chg->bypass) {
+			if (chg->user_hold) {
+				chg->user_hold = false;
+				charger_apply_limits(chg);
+			}
+			return 0;
+		}
 		bypass = false;
 		break;
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
 		bypass = true;
 		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		if (!chg->user_hold) {
+			chg->user_hold = true;
+			charger_apply_limits(chg);
+		}
+		return 0;
 	default:
 		return -EINVAL;
 	}
-
-	guard(mutex)(&chg->lock);
 
 	if (chg->bypass == bypass)
 		return 0;
@@ -643,7 +704,9 @@ static int max77759_charger_property_is_writeable(struct power_supply *psy,
 						  enum power_supply_property psp)
 {
 	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
-	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT;
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
 }
 
 static const struct power_supply_desc max77759_charger_desc = {
@@ -655,6 +718,7 @@ static const struct power_supply_desc max77759_charger_desc = {
 	.set_property = max77759_charger_set_property,
 	.property_is_writeable = max77759_charger_property_is_writeable,
 	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
 			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
 };
 
@@ -707,7 +771,8 @@ static int charger_set_mode(struct max77759_charger *chg,
 static void charger_apply_limits(struct max77759_charger *chg)
 {
 	unsigned int level = chg->therm_level;
-	bool inhibit = chg->guard_inhibit || level >= THERM_LEVELS;
+	bool inhibit = chg->guard_inhibit || level >= THERM_LEVELS ||
+		       chg->limit_hold || chg->user_hold;
 
 	if (level && level < THERM_LEVELS &&
 	    THERM_MAIN_UA(level) < chg->base_cc_ua)
@@ -1320,6 +1385,49 @@ static void guard_release(struct max77759_charger *chg)
 	dev_info(chg->dev, "temperature guard off\n");
 }
 
+/*
+ * The charge thresholds, checked with the guard: hold at the end threshold,
+ * charge again at the start one (5 % under the end if it isn't lower).
+ */
+static void limit_update(struct max77759_charger *chg)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	unsigned int end = READ_ONCE(chg->limit_end);
+	unsigned int start = READ_ONCE(chg->limit_start);
+	bool hold = chg->limit_hold;
+	int ret;
+
+	if (end >= 100) {
+		hold = false;
+	} else {
+		psy = power_supply_get_by_name(guard_psy);
+		if (!psy)
+			return;
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY,
+						&val);
+		power_supply_put(psy);
+		if (ret)
+			return;
+		if (start >= end)
+			start = end > 5 ? end - 5 : 0;
+		if (val.intval >= end)
+			hold = true;
+		else if (val.intval <= start)
+			hold = false;
+	}
+
+	scoped_guard(mutex, &chg->lock) {
+		if (hold == chg->limit_hold)
+			return;
+		chg->limit_hold = hold;
+		charger_apply_limits(chg);
+	}
+	dev_info(chg->dev, "charge limit: %s\n",
+		 hold ? "holding at the end threshold" : "charging");
+	power_supply_changed(chg->psy);
+}
+
 static void guard_work_item(struct work_struct *work)
 {
 	struct max77759_charger *chg =
@@ -1328,6 +1436,8 @@ static void guard_work_item(struct work_struct *work)
 	unsigned int next_ms = GUARD_PERIOD_MS;
 	bool read_ok;
 	u32 fv, cc;
+
+	limit_update(chg);
 
 	if (!temp_guard) {
 		WRITE_ONCE(chg->guard_no_reading, false);
@@ -1509,6 +1619,7 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	 * unregisters the notifier before it cancels the work.
 	 */
 	chg->guard_band = -2;
+	chg->limit_end = 100;	/* no charge limit until userspace sets one */
 	ret = devm_delayed_work_autocancel(dev, &chg->guard_work, guard_work_item);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to initialize guard work\n");
