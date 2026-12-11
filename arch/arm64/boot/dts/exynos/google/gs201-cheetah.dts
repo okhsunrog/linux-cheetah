@@ -623,7 +623,6 @@
 						| PDO_FIXED_DUAL_ROLE))
 				     PDO_FIXED(9000, 2200, 0)
 				     PDO_PPS_APDO(5000, 11000, 3000)>;
-			pd-disable;
 			typec-power-opmode = "default";
 		};
 	};
@@ -1592,3 +1591,124 @@
 &sysmmu_mfc1 {
 	status = "okay";
 };
+
+/*
+ * Brought up on cheetah with Omamobile's overlays (device/cheetah/overlays), now part of the
+ * board: Type-C through TCPM with the PHY's orientation switch and dwc3's role switch
+ * (usbc-tcpm-test, usbc-role-test; USB PD on), the S2MPG12 main PMIC for its RTC
+ * (suspend-pmic-test), the AoC with Trusty, GSA, its SysMMU and mailboxes (aoc-core-test), the
+ * CS35L41 speaker amplifiers on SPI7 (audio-amps-test) and the AoC sound card (aoc-sound-test,
+ * gs201-cheetah-aoc-sound.dtsi).
+ */
+
+/* usbc-tcpm-test */
+&{/soc@0/usi@10d600c0/i2c@10d60000/usb-typec@25} {
+	status = "okay";
+};
+
+&{/soc@0/usi@10d600c0/i2c@10d60000/usb-typec@25/connector} {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			usbc0_orien_sw: endpoint {
+				remote-endpoint = <&usbdrd31_phy_orien_switch>;
+			};
+		};
+	};
+};
+
+&{/soc@0/phy@11200000} {
+	orientation-switch;
+
+	port {
+		usbdrd31_phy_orien_switch: endpoint {
+			remote-endpoint = <&usbc0_orien_sw>;
+		};
+	};
+};
+
+/* usbc-role-test */
+&{/soc@0/usi@10d600c0/i2c@10d60000/usb-typec@25/connector/ports} {
+	port@1 {
+		reg = <1>;
+
+		usbc0_role_sw: endpoint {
+			remote-endpoint = <&usbdrd31_dwc3_role_switch>;
+		};
+	};
+};
+
+&{/soc@0/usb@11210000} {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+
+	port {
+		usbdrd31_dwc3_role_switch: endpoint {
+			remote-endpoint = <&usbc0_role_sw>;
+		};
+	};
+};
+
+/* suspend-pmic-test */
+&{/firmware/power-management/pmic-1} {
+	status = "okay";
+};
+
+/* aoc-core-test */
+&{/trusty} {
+	status = "okay";
+};
+
+&{/soc@0/gsa@17c90000} {
+	status = "okay";
+};
+
+&{/soc@0/sysmmu@1a090000} {
+	status = "okay";
+};
+
+&{/soc@0/mailbox@18300000} {
+	status = "okay";
+};
+
+&{/soc@0/mailbox@18320000} {
+	status = "okay";
+};
+
+&{/soc@0/mailbox@18340000} {
+	status = "okay";
+};
+
+&{/soc@0/aoc@181d0000} {
+	google,board-id = <0x30301>;
+	google,board-rev = <0x10000>;
+	status = "okay";
+};
+
+/* audio-amps-test */
+&{/soc@0/pinctrl@10840000} {
+	status = "okay";
+};
+
+&{/soc@0/usi@109600c0} {
+	status = "okay";
+};
+
+&{/soc@0/usi@109600c0/spi@10960000} {
+	status = "okay";
+};
+
+&{/soc@0/usi@109600c0/spi@10960000/amplifier@0} {
+	status = "okay";
+};
+
+&{/soc@0/usi@109600c0/spi@10960000/amplifier@1} {
+	status = "okay";
+};
+
+#include "gs201-cheetah-aoc-sound.dtsi"
