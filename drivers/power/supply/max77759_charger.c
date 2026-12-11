@@ -70,6 +70,15 @@ MODULE_PARM_DESC(guard_psy, "Battery power supply whose temp and voltage_now the
 #define GUARD_CV_RANGE_UV		100000	/* at the tier: the gauge reads
 						 * below the chargers' sense */
 #define GUARD_CHARGING_UA		50000	/* less is not charging */
+/* IR-drop compensation (guard_comp()), stock's msc_logic_irdrop() values */
+#define GUARD_COMP_MS			3000	/* poll while compensating */
+#define GUARD_COMP_STEP_MV		20
+#define GUARD_COMP_UTV_UV		12500	/* raise when this far under */
+#define GUARD_COMP_DEBOUNCE		2	/* readings under before a raise */
+#define GUARD_COMP_HOLD			7	/* readings without a raise after
+						 * the gauge went over */
+#define GUARD_COMP_DPCT			1020	/* at most 2 % over the tier */
+#define GUARD_COMP_HW_MAX_MV		4500	/* CHG_CV_PRM's top */
 #define GUARD_HYST_DECIC		20	/* 2.0 C into a band before relaxing */
 #define GUARD_NBANDS			6
 #define GUARD_NTIERS			3
@@ -193,6 +202,8 @@ struct max77759_charger {
 	bool guard_no_reading;	/* inhibited for want of a reading */
 	int guard_tier;
 	int guard_switch_cnt;	/* readings under the next tier's current */
+	u32 guard_comp_mv;	/* float over the tier's, for the IR drop */
+	int guard_comp_cnt;	/* > 0: readings under; < 0: hold after over */
 	u32 fv_max_mv;		/* limits from the battery description */
 	u32 cc_max_ua;
 	u32 design_uah;
@@ -1373,9 +1384,64 @@ static void guard_set_limits(struct max77759_charger *chg, u32 cc_ua,
 	charger_apply_limits(chg);
 }
 
+/*
+ * IR-drop compensation, as stock's msc_logic_irdrop() does: the charger
+ * regulates its float at its own battery sense, the gauge reads the cell
+ * behind the sense resistor and the contacts (~60 mOhm: 30 mV at 0.5 A), so
+ * the cell tapers under the tier's voltage. While the main charger charges at
+ * a tier's voltage, raise its float a step once the gauge has read more than
+ * GUARD_COMP_UTV_UV under the tier for GUARD_COMP_DEBOUNCE readings; lower
+ * it a step as soon as the gauge reads over the tier, and hold off raising
+ * for a while. Never more than 2 % over the tier (and the chip stops at
+ * 4.5 V). Anything else (another tier or band, not charging, a direct
+ * charger feeding the battery, a hold) drops it: the cell voltage is what
+ * the tier limits, the float over it only makes up for the drop.
+ */
+static u32 guard_comp(struct max77759_charger *chg, bool keep, u32 fv,
+		      int uv, int ua, unsigned int *next_ms)
+{
+	u32 cap = min(fv * GUARD_COMP_DPCT / 1000, GUARD_COMP_HW_MAX_MV) - fv;
+	u32 comp = chg->guard_comp_mv;
+	bool main_charging;
+
+	scoped_guard(mutex, &chg->lock)
+		main_charging = chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON &&
+				!chg->bypass && !chg->limit_hold &&
+				!chg->user_hold;
+
+	if (!keep || !main_charging || ua < GUARD_CHARGING_UA ||
+	    uv < (int)fv * 1000 - GUARD_CV_RANGE_UV) {
+		comp = 0;
+		chg->guard_comp_cnt = 0;
+	} else if (uv > (int)fv * 1000) {
+		comp = comp > GUARD_COMP_STEP_MV ? comp - GUARD_COMP_STEP_MV : 0;
+		chg->guard_comp_cnt = -GUARD_COMP_HOLD;
+		*next_ms = GUARD_COMP_MS;
+	} else {
+		if (chg->guard_comp_cnt < 0)
+			chg->guard_comp_cnt++;
+		else if (uv >= (int)fv * 1000 - GUARD_COMP_UTV_UV)
+			chg->guard_comp_cnt = 0;
+		else if (++chg->guard_comp_cnt >= GUARD_COMP_DEBOUNCE) {
+			comp += GUARD_COMP_STEP_MV;
+			chg->guard_comp_cnt = 0;
+		}
+		*next_ms = GUARD_COMP_MS;
+	}
+	comp = min(comp, cap);
+
+	if (comp != chg->guard_comp_mv)
+		dev_info(chg->dev, "battery %d mV, %d mA: float %u + %u mV for the IR drop\n",
+			 uv / 1000, ua / 1000, fv, comp);
+	chg->guard_comp_mv = comp;
+	return comp;
+}
+
 /* Back to the limits from the battery description, charging allowed */
 static void guard_release(struct max77759_charger *chg)
 {
+	chg->guard_comp_mv = 0;
+	chg->guard_comp_cnt = 0;
 	set_float_voltage_limit(chg, chg->fv_max_mv);
 	guard_set_limits(chg, chg->cc_max_ua, false);
 	chg->guard_active = false;
@@ -1474,6 +1540,12 @@ static void guard_work_item(struct work_struct *work)
 		chg->guard_band = -1;
 		WRITE_ONCE(chg->guard_cc_ua, 0);
 		guard_set_limits(chg, chg->base_cc_ua, true);
+		if (chg->guard_comp_mv) {
+			chg->guard_comp_mv = 0;
+			chg->guard_comp_cnt = 0;
+			set_float_voltage_limit(chg, READ_ONCE(chg->guard_fv_mv) ?:
+						chg->fv_max_mv);
+		}
 		goto out;
 	}
 
@@ -1516,7 +1588,10 @@ static void guard_work_item(struct work_struct *work)
 			 guard_temp_decic[band] / 10, guard_temp_decic[band + 1] / 10,
 			 fv, cc);
 
-	set_float_voltage_limit(chg, fv);
+	/* The direct charger follows guard_fv_mv: the tier, uncompensated */
+	set_float_voltage_limit(chg, fv + guard_comp(chg,
+			band == chg->guard_band && tier == chg->guard_tier,
+			fv, uv, ua, &next_ms));
 	guard_set_limits(chg, cc, false);
 	chg->guard_band = band;
 	chg->guard_tier = tier;
