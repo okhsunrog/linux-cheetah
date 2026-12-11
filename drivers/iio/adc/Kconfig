@@ -1558,6 +1558,20 @@ config RZT2H_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called rzt2h_adc.
 
+config S2MPG13_ADC
+	tristate "Samsung S2MPG13 NTC thermistor ADC"
+	depends on MFD_SEC_ACPM || COMPILE_TEST
+	depends on REGMAP
+	help
+	  Say yes here to support the NTC thermistor inputs of the Samsung
+	  S2MPG13 PMIC, the sub-PMIC paired with Google's gs201 SoC (Pixel 7
+	  phones). The driver starts the PMIC's NTC engine and reports the
+	  raw codes of its eight channels; generic-adc-thermal turns them
+	  into thermal zones.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called s2mpg13-adc.
+
 config SC27XX_ADC
 	tristate "Spreadtrum SC27xx series PMICs ADC"
 	depends on MFD_SC27XX_PMIC || COMPILE_TEST
