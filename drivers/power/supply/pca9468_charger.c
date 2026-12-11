@@ -21,9 +21,11 @@
  *    and CURRENT_NOW send a request. A PPS contract lapses unless it is renewed
  *    within 10 s, so the last request is repeated when nothing else was sent.
  *  - the main charger (MAX77759): CONSTANT_CHARGE_CURRENT and _VOLTAGE are what
- *    the battery may take now (its temperature and voltage steps), followed
- *    while charging; CHARGE_BEHAVIOUR = force-discharge turns its buck off
- *    while this converter has the input.
+ *    the battery may take now (its temperature and voltage steps, and the
+ *    skin temperature's limit for this converter), followed while charging;
+ *    a CHARGE_CONTROL_LIMIT above 0 says the current is a thermal limit;
+ *    CHARGE_BEHAVIOUR = force-discharge turns its buck off while this
+ *    converter has the input.
  *  - this one, for status.
  *
  * Copyright 2018-2020 NXP
@@ -393,6 +395,16 @@ static int pca9468_read_limits(struct pca9468_charger *pca)
 	pca->fv_final_uv = fv;
 
 	return 0;
+}
+
+/* The main charger's thermal limit is on (any level) */
+static bool pca9468_throttled(struct pca9468_charger *pca)
+{
+	int level;
+
+	return !pca9468_psy_get(pca->main,
+				POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT, &level) &&
+	       level > 0;
 }
 
 /* Half the battery current, within the board's and the source's limits */
@@ -871,12 +883,20 @@ static int pca9468_running_check(struct pca9468_charger *pca,
 		return -ECANCELED;
 	}
 
-	/* The battery's limits move with its voltage and temperature */
+	/*
+	 * The battery's limits move with its voltage and temperature, and
+	 * with the main charger's thermal limit. Under this converter's
+	 * minimum the main charger takes over; a thermal limit lifts again,
+	 * so that is no end of the charge.
+	 */
 	old_fv = pca->fv_uv;
 	ret = pca9468_read_limits(pca);
 	if (ret || pca->cc_ua < 2 * PCA9468_TA_MIN_CUR_UA) {
-		pca->finished = !ret;
+		bool throttled = !ret && pca9468_throttled(pca);
+
+		pca->finished = !ret && !throttled;
 		pca9468_stop(pca, ret ? "no limits from the main charger" :
+			     throttled ? "thermal limit under the minimum" :
 			     "the battery takes too little now");
 		return -ECANCELED;
 	}
