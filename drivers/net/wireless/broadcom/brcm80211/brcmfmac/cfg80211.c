@@ -89,6 +89,11 @@
 
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
 
+static int brcmf_pm2_sleep_ret = -1;
+module_param_named(pm2_sleep_ret, brcmf_pm2_sleep_ret, int, 0644);
+MODULE_PARM_DESC(pm2_sleep_ret,
+		 "Power save return-to-sleep time in ms where user space sets none, applied when power save is switched on (default -1: the firmware's own)");
+
 /* Dump obss definitions */
 #define ACS_MSRMNT_DELAY		80
 #define CHAN_NOISE_DUMMY		(-80)
@@ -3459,6 +3464,8 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	 * conversion to u32 would clamp it to: that keeps the radio awake
 	 * for 2 s after every frame.
 	 */
+	if (timeout < 0)
+		timeout = READ_ONCE(brcmf_pm2_sleep_ret);
 	if (timeout < 0)
 		goto done;
 
