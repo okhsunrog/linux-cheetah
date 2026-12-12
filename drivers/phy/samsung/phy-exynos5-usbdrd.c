@@ -507,8 +507,12 @@ struct exynos5_usbdrd_phy_drvdata {
  *	       reference clocks' for SS and HS operations
  * @regulators: regulators for phy
  * @sw: TypeC orientation switch handle
- * @orientation: TypeC connector orientation - normal or flipped
+ * @orientation: TypeC connector orientation - normal or flipped; the last
+ *		 one reported while connected, i.e. what the SS lanes are (or
+ *		 will be) programmed for
  * @orientation_known: TypeC has reported an orientation at least once
+ * @attached: TypeC reported a connection (orientation other than none)
+ * @pipe3_initialized: gs101 PIPE3 phy is initialized (and not isolated)
  * @vbus_node: entry in the list of PHYs whose VBUS valid follows TypeC
  */
 struct exynos5_usbdrd_phy {
@@ -534,6 +538,8 @@ struct exynos5_usbdrd_phy {
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
 	bool orientation_known;
+	bool attached;
+	bool pipe3_initialized;
 	struct list_head vbus_node;
 };
 
@@ -551,8 +557,7 @@ static DEFINE_MUTEX(exynos5_usbdrd_vbus_lock);
 static bool exynos5_usbdrd_vbus_forced(struct exynos5_usbdrd_phy *phy_drd)
 {
 	return !phy_drd->sw || READ_ONCE(force_vbus_valid) ||
-	       !phy_drd->orientation_known ||
-	       phy_drd->orientation != TYPEC_ORIENTATION_NONE;
+	       !phy_drd->orientation_known || phy_drd->attached;
 }
 
 /* Caller holds phy_mutex, with the PHY clocks on */
@@ -1760,6 +1765,8 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 	u32 reg;
 	int ret;
 
+	lockdep_assert_held(&phy_drd->phy_mutex);
+
 	exynos5_usbdrd_usbdp_g2_v4_ctrl_pma_ready(phy_drd);
 
 	/* force aux off */
@@ -1784,7 +1791,17 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 	if (ret)
 		return ret;
 
-	return exynos5_usbdrd_usbdp_g2_v4_pma_check_cdr_lock(phy_drd);
+	ret = exynos5_usbdrd_usbdp_g2_v4_pma_check_cdr_lock(phy_drd);
+	if (ret)
+		return ret;
+
+	/*
+	 * Set this while still holding phy_mutex, so that the orientation
+	 * switch callback can't miss an orientation change.
+	 */
+	phy_drd->pipe3_initialized = true;
+
+	return 0;
 }
 
 static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
@@ -1830,6 +1847,9 @@ static int exynos5_usbdrd_gs101_phy_exit(struct phy *phy)
 		ret = exynos850_usbdrd_phy_exit(phy);
 		if (ret)
 			return ret;
+	} else {
+		scoped_guard(mutex, &phy_drd->phy_mutex)
+			phy_drd->pipe3_initialized = false;
 	}
 
 	exynos5_usbdrd_phy_isol(inst, true);
@@ -1927,12 +1947,53 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 	}
 
 	scoped_guard(mutex, &phy_drd->phy_mutex) {
+		bool reinit_pipe3 = false;
+
 		if (!phy_drd->orientation_known)
 			dev_info(phy_drd->dev,
 				 "Type-C reported orientation %d, VBUS valid follows it from now on\n",
 				 orientation);
 
-		phy_drd->orientation = orientation;
+		/*
+		 * The SS lanes are configured during PIPE3 init, for
+		 * TYPEC_ORIENTATION_NORMAL or else as reversed. If the PIPE3
+		 * phy is initialized already (e.g. the orientation is only
+		 * known after the USB controller probed) and the lanes have
+		 * to change, initialize it again, before signalling VBUS valid
+		 * to the controller. Rewriting the lane mux alone isn't enough
+		 * for the SS link to come up.
+		 *
+		 * TYPEC_ORIENTATION_NONE (unplug) isn't stored: while the PIPE3
+		 * phy is initialized, phy_drd->orientation is what the lanes are
+		 * programmed for, otherwise it is what the next PIPE3 init will
+		 * program.
+		 *
+		 * Don't return an error, so that the Type-C port manager still
+		 * configures the USB role.
+		 */
+		if (orientation != TYPEC_ORIENTATION_NONE) {
+			bool was_normal = (phy_drd->orientation ==
+					   TYPEC_ORIENTATION_NORMAL);
+			bool is_normal = (orientation ==
+					  TYPEC_ORIENTATION_NORMAL);
+
+			reinit_pipe3 = (phy_drd->pipe3_initialized &&
+					is_normal != was_normal);
+			phy_drd->orientation = orientation;
+		}
+
+		if (reinit_pipe3) {
+			const struct exynos5_usbdrd_phy_config *cfg =
+				phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg;
+
+			ret = cfg->phy_init(phy_drd);
+			if (ret)
+				dev_warn(phy_drd->dev,
+					 "Failed to reconfigure SS lanes: %d\n",
+					 ret);
+		}
+
+		phy_drd->attached = orientation != TYPEC_ORIENTATION_NONE;
 		phy_drd->orientation_known = true;
 		exynos850_usbdrd_set_vbus_valid(phy_drd);
 	}
