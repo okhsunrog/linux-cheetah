@@ -21,7 +21,8 @@
  *
  * The inputs are thermal zone nodes (under /thermal-zones), found by name
  * once registered; a virtual sensor's own zone can be the input of another
- * one. No cycles.
+ * one. No cycles. Nothing holds the input zones: unbind a virtual sensor
+ * before the driver of one of its inputs.
  */
 
 #include <linux/device.h>
@@ -132,11 +133,13 @@ static int thermal_virtual_probe(struct platform_device *pdev)
 					     "waiting for thermal zone %s\n",
 					     zone->name);
 
-		/* Unbind before an input zone goes away */
-		if (!device_link_add(dev, thermal_zone_device(tz),
-				     DL_FLAG_AUTOREMOVE_CONSUMER))
-			return dev_err_probe(dev, -EINVAL, "linking to %s\n",
-					     zone->name);
+		/*
+		 * No device link: a zone is a class device with no driver, and
+		 * a managed link to it warns when this driver binds. The
+		 * inputs' providers (generic-adc-thermal, this driver) aren't
+		 * unloaded while the phone runs; unbind this one first if they
+		 * ever are.
+		 */
 		tv->in[i] = tz;
 	}
 
