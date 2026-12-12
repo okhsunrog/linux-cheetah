@@ -9,7 +9,11 @@
  * registers and clears them. So, between two latches,
  *
  *   average power = acc * resolution / count
- *   energy        = acc * resolution / sample rate
+ *   energy        = average power * time between the latches
+ *
+ * The second is acc * resolution / sample rate with the rate measured from
+ * the count, as Google's driver does: the PMIC's clock is only good to
+ * 12.5%, which this keeps out of the energy.
  *
  * The meter can get stuck with its sample count saturated, and then only
  * its software reset in the MT_TRIM block brings it back. So the driver
@@ -74,6 +78,14 @@
 /* 31.25 Hz for the external channels, as stock programs them */
 #define S2MPG12_EXT_31P25HZ		2
 #define S2MPG12_FLUSH_PERIOD		(30 * 60 * HZ)
+
+/*
+ * The measured sample rate is used for a window of at least 20 samples,
+ * whose latch took less than 100 ms and whose rate is within the clock's
+ * 12.5% (Google's limits); otherwise the nominal one.
+ */
+#define S2MPG12_RATE_MIN_COUNT		20
+#define S2MPG12_RATE_MAX_IO_US		(100 * USEC_PER_MSEC)
 
 #define S2MPG12_INTERVAL_MIN_MS		100
 #define S2MPG12_INTERVAL_MAX_MS		60000
@@ -194,46 +206,83 @@ static int s2mpg12_meter_bucken_bit(u8 mux)
 	return -1;
 }
 
-static void s2mpg12_meter_account(struct s2mpg12_meter_channel *ch, u64 acc,
-				  u32 count)
+/*
+ * Whether the sample rate measured over a window can be trusted: enough
+ * samples, a latch that was not held up, and a rate within the clock's
+ * tolerance. A meter that was stopped or reset during the window falls
+ * below that, and then the nominal rate counts the samples it did take.
+ */
+static bool s2mpg12_meter_rate_ok(u32 count, s64 elapsed_us, s64 io_us)
 {
-	u64 pj;
+	u64 expected;
 
-	pj = mul_u64_u64_div_u64(acc, ch->res_pw, S2MPG12_RATE_HZ);
-	pj += ch->energy_rem_pj;
-	ch->energy_uj += div_u64_rem(pj, 1000000, &ch->energy_rem_pj);
-	if (count)
-		ch->power_uw = mul_u64_u64_div_u64(acc, ch->res_pw,
-						   (u64)count * 1000000);
+	if (count < S2MPG12_RATE_MIN_COUNT || elapsed_us <= 0 ||
+	    io_us >= S2MPG12_RATE_MAX_IO_US)
+		return false;
+
+	/* count / elapsed within 7/8 and 9/8 of the nominal rate */
+	expected = (u64)elapsed_us * S2MPG12_RATE_HZ;
+
+	return (u64)count * 8 * USEC_PER_SEC >= expected * 7 &&
+	       (u64)count * 8 * USEC_PER_SEC <= expected * 9;
 }
 
-/* Latch the accumulators and the count, which also clears them, and read them */
-static int s2mpg12_meter_snapshot(struct s2mpg12_meter *m, u64 *acc, u32 *count)
+static void s2mpg12_meter_account(struct s2mpg12_meter_channel *ch, u64 acc,
+				  u32 count, s64 elapsed_us, bool rate_ok)
 {
+	u64 power_pw, pj;
+
+	if (!count)
+		return;
+
+	power_pw = mul_u64_u64_div_u64(acc, ch->res_pw, count);
+	if (rate_ok)
+		pj = mul_u64_u64_div_u64(power_pw, elapsed_us, USEC_PER_SEC);
+	else
+		pj = mul_u64_u64_div_u64(acc, ch->res_pw, S2MPG12_RATE_HZ);
+
+	pj += ch->energy_rem_pj;
+	ch->energy_uj += div_u64_rem(pj, 1000000, &ch->energy_rem_pj);
+	ch->power_uw = div_u64(power_pw, 1000000);
+}
+
+/*
+ * Latch the accumulators and the count, which also clears them, and read
+ * them. *latched is the boot time right after the latch was requested,
+ * where one window ends and the next starts; *io_us how long the request
+ * took.
+ */
+static int s2mpg12_meter_snapshot(struct s2mpg12_meter *m, u64 *acc, u32 *count,
+				  ktime_t *latched, s64 *io_us)
+{
+	u8 buf[6 * S2MPG12_METER_CHANNELS];
 	unsigned int val;
-	u8 buf[6];
+	ktime_t start;
 	int i, ret;
 
+	start = ktime_get_boottime();
 	ret = regmap_set_bits(m->regmap, S2MPG12_METER_CTRL2, S2MPG12_ASYNC_RD);
 	if (ret)
 		return ret;
+	*latched = ktime_get_boottime();
+	*io_us = ktime_us_delta(*latched, start);
 
+	/* Up to one internal sample period (8 ms) on gs201 */
 	ret = regmap_read_poll_timeout(m->regmap, S2MPG12_METER_CTRL2, val,
 				       !(val & S2MPG12_ASYNC_RD), 500, 20000);
 	if (ret)
 		return ret;
 
-	for (i = 0; i < S2MPG12_METER_CHANNELS; i++) {
-		if (!m->ch[i].used)
-			continue;
-		ret = regmap_bulk_read(m->regmap, S2MPG12_METER_ACC_DATA(i),
-				       buf, sizeof(buf));
-		if (ret)
-			return ret;
-		acc[i] = ((u64)get_unaligned_le16(&buf[4]) << 32 |
-			  get_unaligned_le32(buf)) &
+	/* All twelve in one go: nine ACPM transfers rather than twelve */
+	ret = regmap_bulk_read(m->regmap, S2MPG12_METER_ACC_DATA(0), buf,
+			       sizeof(buf));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < S2MPG12_METER_CHANNELS; i++)
+		acc[i] = ((u64)get_unaligned_le16(&buf[6 * i + 4]) << 32 |
+			  get_unaligned_le32(&buf[6 * i])) &
 			 GENMASK_ULL(S2MPG12_ACC_BITS - 1, 0);
-	}
 
 	ret = regmap_bulk_read(m->regmap, S2MPG12_METER_ACC_COUNT, buf, 3);
 	if (ret)
@@ -335,6 +384,7 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 static int s2mpg12_meter_restart(struct s2mpg12_meter *m)
 {
 	u64 acc[S2MPG12_METER_CHANNELS];
+	s64 io_us;
 	u32 count;
 	int ret;
 
@@ -345,9 +395,7 @@ static int s2mpg12_meter_restart(struct s2mpg12_meter *m)
 	if (ret)
 		return ret;
 
-	m->last = ktime_get_boottime();
-
-	return s2mpg12_meter_snapshot(m, acc, &count);
+	return s2mpg12_meter_snapshot(m, acc, &count, &m->last, &io_us);
 }
 
 /*
@@ -370,14 +418,15 @@ static bool s2mpg12_meter_stuck(struct s2mpg12_meter *m, u32 count,
 static int s2mpg12_meter_latch(struct s2mpg12_meter *m)
 {
 	u64 acc[S2MPG12_METER_CHANNELS];
+	s64 elapsed_us, io_us;
+	bool rate_ok;
 	ktime_t now;
 	u32 count;
 	int i, ret;
 
 	lockdep_assert_held(&m->lock);
 
-	now = ktime_get_boottime();
-	ret = s2mpg12_meter_snapshot(m, acc, &count);
+	ret = s2mpg12_meter_snapshot(m, acc, &count, &now, &io_us);
 	if (ret)
 		return ret;
 
@@ -388,9 +437,13 @@ static int s2mpg12_meter_latch(struct s2mpg12_meter *m)
 		return s2mpg12_meter_restart(m);
 	}
 
+	elapsed_us = ktime_us_delta(now, m->last);
+	rate_ok = s2mpg12_meter_rate_ok(count, elapsed_us, io_us);
+
 	for (i = 0; i < S2MPG12_METER_CHANNELS; i++)
 		if (m->ch[i].used)
-			s2mpg12_meter_account(&m->ch[i], acc[i], count);
+			s2mpg12_meter_account(&m->ch[i], acc[i], count,
+					      elapsed_us, rate_ok);
 
 	m->last = now;
 
