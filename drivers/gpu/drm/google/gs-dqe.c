@@ -153,10 +153,14 @@ void gs_dqe_prepare(struct gs_dqe *q, const struct drm_crtc_state *old,
 	const struct drm_property_blob *blob = gs_state(state)->cgc;
 	const struct drm_color_lut *lut;
 
-	if (!blob || (q->active && old->active && gs_state(old)->cgc == blob))
+	/* CGC_CON and the SRAM have a separate shadow request on GS201.
+	 * Latch even a disable when another block keeps the DQE path on.
+	 */
+	q->cgc_pending = blob != gs_state(old)->cgc ||
+			 (blob && (!q->active || !old->active));
+	if (!blob || !q->cgc_pending)
 		return;
 
-	q->cgc_pending = true;
 	lut = blob->data;
 	for (unsigned int i = 0; i < GS_CGC_POINTS; i += 2)
 		for (unsigned int c = 0; c < 3; c++)
@@ -220,6 +224,8 @@ bool gs_dqe_update(struct gs_dqe *q, const struct drm_crtc_state *state, bool te
 
 		gs_matrix(q, GAMMA_MATRIX, extra ? extra->gamma_matrix : NULL);
 		gs_matrix(q, LINEAR_MATRIX, state ? state->ctm : NULL);
+		if (!state)
+			q->cgc_pending = true;
 		writel(cgc, q->regs + CGC_CON);
 		writel(cgc ? 0x45 : 0, q->regs + CGC_DITHER);
 		gs_dqe_lut(q, DEGAMMA, lut ? state->degamma_lut : NULL, 1);
