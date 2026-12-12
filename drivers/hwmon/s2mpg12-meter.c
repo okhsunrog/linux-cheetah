@@ -50,6 +50,7 @@
 #define S2MPG12_METER_CTRL2		0x09
 #define   S2MPG12_ASYNC_RD		BIT(7)
 #define   S2MPG12_EXT_CHANNEL_EN	GENMASK(5, 3)
+#define   S2MPG12_EXT_SAMP_RATE		GENMASK(2, 0)
 #define S2MPG12_METER_CTRL4		0x0b	/* channels 0-7, 0: power */
 #define S2MPG12_METER_CTRL5		0x0c
 #define   S2MPG12_ACC_MODE_HI		GENMASK(3, 0)	/* channels 8-11 */
@@ -70,6 +71,8 @@
 /* 125 Hz: the rate Google uses, and ACC_COUNT then lasts 139 minutes */
 #define S2MPG12_INT_125HZ		4
 #define S2MPG12_RATE_HZ			125
+/* 31.25 Hz for the external channels, as stock programs them */
+#define S2MPG12_EXT_31P25HZ		2
 #define S2MPG12_FLUSH_PERIOD		(30 * 60 * HZ)
 
 #define S2MPG12_INTERVAL_MIN_MS		100
@@ -305,14 +308,22 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 	if (ret)
 		return ret;
 
-	/* The external channel enables only change with the ext meter off */
+	/*
+	 * The external channel enables only change with the ext meter off.
+	 * All three are on, and the external rate is stock's, as Google's
+	 * driver sets them.
+	 */
 	if (meter_en & S2MPG12_EXT_METER_EN) {
 		ret = regmap_clear_bits(regmap, S2MPG12_METER_CTRL1,
 					S2MPG12_EXT_METER_EN);
 		if (ret)
 			return ret;
-		ret = regmap_set_bits(regmap, S2MPG12_METER_CTRL2,
-				      S2MPG12_EXT_CHANNEL_EN);
+		ret = regmap_update_bits(regmap, S2MPG12_METER_CTRL2,
+					 S2MPG12_EXT_CHANNEL_EN |
+					 S2MPG12_EXT_SAMP_RATE,
+					 S2MPG12_EXT_CHANNEL_EN |
+					 FIELD_PREP(S2MPG12_EXT_SAMP_RATE,
+						    S2MPG12_EXT_31P25HZ));
 		if (ret)
 			return ret;
 	}
