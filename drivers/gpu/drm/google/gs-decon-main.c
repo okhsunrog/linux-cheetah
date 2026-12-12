@@ -493,6 +493,8 @@ struct gs_decon {
 	spinlock_t lock;
 	struct drm_pending_vblank_event *event;
 	bool flip_pending;
+	/* Capture only the black wake frame and the first plane after enable. */
+	enum { WAKE_IDLE, WAKE_BLACK, WAKE_NEXT, WAKE_PLANE, WAKE_LATCHED } wake;
 	dma_addr_t scanout;
 	u32 dma_format;
 	u32 flip_mask;
@@ -784,6 +786,11 @@ static void gs_decon_send_event_locked(struct gs_decon *dc)
 /* The new address is in use: complete the flip. dc->lock is held. */
 static void gs_decon_flip_done_locked(struct gs_decon *dc, bool late)
 {
+	if (unlikely(dc->wake == WAKE_BLACK || dc->wake == WAKE_PLANE)) {
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_LATCH, late);
+		if (dc->wake == WAKE_PLANE)
+			dc->wake = WAKE_LATCHED;
+	}
 	dc->flip_pending = false;
 	dc->flips++;
 	if (late)
@@ -825,6 +832,8 @@ static irqreturn_t gs_decon_fs_irq(int irq, void *data)
 
 	spin_lock(&dc->lock);
 	dc->fs_count++;
+	if (unlikely(dc->wake == WAKE_BLACK || dc->wake == WAKE_PLANE))
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_START, dc->fs_count);
 	dc->in_flight = true;
 	gs_decon_storm_check(dc);
 
@@ -871,6 +880,11 @@ static irqreturn_t gs_decon_fd_irq(int irq, void *data)
 		if (dc->flip_pending && gs_decon_flip_latched(dc, 0))
 			gs_decon_flip_done_locked(dc, true);
 		gs_decon_disarm_locked(dc);
+	}
+	if (unlikely(dc->wake == WAKE_BLACK || dc->wake == WAKE_LATCHED)) {
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_DONE, dc->fd_seq);
+		if (dc->wake == WAKE_LATCHED)
+			dc->wake = WAKE_IDLE;
 	}
 	spin_unlock(&dc->lock);
 	wake_up(&dc->frame_wq);
@@ -962,6 +976,10 @@ static void gs_decon_flip_timeout(struct work_struct *work)
 	if (dc->flip_pending) {
 		dc->flip_pending = false;
 		dc->flip_timeouts++;
+		if (dc->wake == WAKE_BLACK || dc->wake == WAKE_PLANE) {
+			gs_dsim_wake_event(dc->dsim, GS_WAKE_TIMEOUT, -ETIMEDOUT);
+			dc->wake = WAKE_IDLE;
+		}
 		dev_warn_ratelimited(dc->dev,
 				     "flip not taken in %u ms (no TE?), SHD_REG_UP_REQ 0x%08x\n",
 				     GS_DECON_FLIP_TIMEOUT_MS,
@@ -1220,17 +1238,20 @@ static void gs_decon_park(struct gs_decon *dc)
 
 /* Refresh rate */
 
-static void gs_decon_wait_frame_done_from(struct gs_decon *dc, unsigned int seq)
+static int gs_decon_wait_frame_done_from(struct gs_decon *dc, unsigned int seq)
 {
-	if (!wait_event_timeout(dc->frame_wq, READ_ONCE(dc->fd_seq) != seq,
-				msecs_to_jiffies(GS_DECON_FRAME_DONE_TIMEOUT_MS)))
-		dev_warn_ratelimited(dc->dev, "no frame done in %u ms\n",
-				     GS_DECON_FRAME_DONE_TIMEOUT_MS);
+	if (wait_event_timeout(dc->frame_wq, READ_ONCE(dc->fd_seq) != seq,
+			       msecs_to_jiffies(GS_DECON_FRAME_DONE_TIMEOUT_MS)))
+		return 0;
+
+	dev_warn_ratelimited(dc->dev, "no frame done in %u ms\n",
+			     GS_DECON_FRAME_DONE_TIMEOUT_MS);
+	return -ETIMEDOUT;
 }
 
-static void gs_decon_wait_frame_done(struct gs_decon *dc)
+static int gs_decon_wait_frame_done(struct gs_decon *dc)
 {
-	gs_decon_wait_frame_done_from(dc, READ_ONCE(dc->fd_seq));
+	return gs_decon_wait_frame_done_from(dc, READ_ONCE(dc->fd_seq));
 }
 
 /*
@@ -1360,7 +1381,7 @@ static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 	bool wake = dc->panel_asleep;
 	unsigned long flags;
 	unsigned int seq;
-	int ret;
+	int ret, wait = -EALREADY;
 
 	if (wake) {
 		ret = gs_dsim_panel_wake(dc->dsim, false);
@@ -1368,6 +1389,11 @@ static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 			/* still in reset: the next screen on tries again */
 			dev_err(dc->dev, "panel cold init failed: %d\n", ret);
 			wake = false;
+		} else {
+			spin_lock_irqsave(&dc->lock, flags);
+			dc->wake = WAKE_BLACK;
+			gs_dsim_wake_event(dc->dsim, GS_WAKE_BLACK, dc->hz);
+			spin_unlock_irqrestore(&dc->lock, flags);
 		}
 	}
 
@@ -1376,7 +1402,7 @@ static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 			gs_decon_floors_busy(dc, dc->hz);
 			gs_decon_run_trigger(dc, true);
 			if (wake)
-				gs_decon_wait_frame_done(dc);
+				wait = gs_decon_wait_frame_done(dc);
 		}
 	} else if (wake) {
 		/* the black frame the panel shows at display on */
@@ -1384,17 +1410,27 @@ static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 		gs_decon_apply_floors(dc, dc->hz);
 		spin_lock_irqsave(&dc->lock, flags);
 		gs_decon_request_locked(dc, false);
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_ARM, dc->flip_mask);
 		seq = dc->fd_seq;
 		spin_unlock_irqrestore(&dc->lock, flags);
 		mutex_unlock(&dc->floor_lock);
 		gs_decon_queue_floor_work(dc);
-		gs_decon_wait_frame_done_from(dc, seq);
+		wait = gs_decon_wait_frame_done_from(dc, seq);
 	}
 
 	if (wake) {
+		spin_lock_irqsave(&dc->lock, flags);
+		dc->wake = WAKE_IDLE;
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_WAIT, wait);
+		spin_unlock_irqrestore(&dc->lock, flags);
 		ret = gs_dsim_panel_wake(dc->dsim, true);
-		if (ret)
+		if (ret) {
 			dev_err(dc->dev, "panel display on failed: %d\n", ret);
+		} else {
+			spin_lock_irqsave(&dc->lock, flags);
+			dc->wake = WAKE_NEXT;
+			spin_unlock_irqrestore(&dc->lock, flags);
+		}
 		dc->panel_asleep = false;
 		dev_dbg(dc->dev, "panel awake\n");
 	}
@@ -1478,6 +1514,11 @@ static void gs_decon_plane_atomic_update(struct drm_plane *plane,
 	color = gs_dqe_update(&dc->dqe, crtc_state, ten);
 	gs_decon_set_scanout_locked(dc, drm_fb_dma_get_gem_addr(new->fb, new, 0),
 				    new->fb->pitches[0], ten, color);
+	if (unlikely(dc->wake == WAKE_NEXT)) {
+		dc->wake = WAKE_PLANE;
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_RATE, dc->hz);
+		gs_dsim_wake_event(dc->dsim, GS_WAKE_PLANE, dc->flip_mask);
+	}
 	spin_unlock_irqrestore(&dc->lock, flags);
 }
 
@@ -1642,6 +1683,8 @@ static void gs_decon_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * is switched off through its backlight's bl_power, or here with
 	 * screen_off=2.
 	 */
+	scoped_guard(spinlock_irqsave, &dc->lock)
+		dc->wake = WAKE_IDLE;
 	gs_decon_park(dc);
 	gs_decon_set_rate(dc, GS_DECON_BOOT_HZ);
 	drm_crtc_vblank_off(crtc);
