@@ -2011,8 +2011,9 @@
 		 */
 		decon0: display-controller@1c240000 {
 			compatible = "google,gs201-decon";
-			reg = <0x1c240000 0x6000>, <0x1c0b0000 0x1000>;
-			reg-names = "main", "dma";
+			reg = <0x1c240000 0x6000>, <0x1c0b0000 0x1000>,
+			      <0x1c2a0000 0xf000>, <0x1c0d0000 0x1000>;
+			reg-names = "main", "dma", "dqe", "dpp";
 			interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
