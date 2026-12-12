@@ -910,6 +910,14 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
+	/* QI_EN_L is shared with the receiver enable. Leave its boot state alone. */
+	wireless-charger@3c {
+		compatible = "idt,p9412";
+		reg = <0x3c>;
+		enable-gpios = <&gpp0 0 GPIO_ACTIVE_LOW>;
+		interrupts-extended = <&gpa9 5 IRQ_TYPE_LEVEL_LOW>;
+	};
+
 	led-controller@63 {
 		compatible = "ti,lm3644";
 		reg = <0x63>;

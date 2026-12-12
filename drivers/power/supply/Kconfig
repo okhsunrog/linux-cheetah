@@ -678,6 +678,17 @@ config CHARGER_MAX77759
 
 	  If built as a module, it will be called max77759_charger.
 
+config CHARGER_P9412
+	tristate "Renesas P9412 wireless receiver diagnostics"
+	depends on I2C && DEBUG_FS
+	help
+	  Read the receiver mode, voltage, current and die temperature
+	  on demand through debugfs. Report the negotiated power for EPP
+	  and proprietary mode. This does not enable the receiver or
+	  route wireless power to the battery.
+
+	  If built as a module, it will be called p9412_charger.
+
 config CHARGER_PCA9468
 	tristate "NXP PCA9468 direct charger driver"
 	depends on I2C
