@@ -487,6 +487,15 @@ config GENERIC_ADC_THERMAL
 	  to this driver. This driver reports the temperature by reading ADC
 	  channel and converts it to temperature based on lookup table.
 
+config THERMAL_VIRTUAL
+	tristate "Virtual thermal sensor from other thermal zones"
+	depends on THERMAL_OF
+	help
+	  A thermal sensor whose temperature is computed from other thermal
+	  zones: a weighted sum with an offset, or their maximum, as phones
+	  estimate the temperature of their case from board thermistors.
+	  Its own thermal zone can then throttle on that estimate.
+
 menu "Qualcomm thermal drivers"
 depends on (ARCH_QCOM && OF) || COMPILE_TEST
 source "drivers/thermal/qcom/Kconfig"
