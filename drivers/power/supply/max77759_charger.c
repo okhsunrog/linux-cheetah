@@ -1689,6 +1689,12 @@ static int max77759_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to initialize retry_lock\n");
 
+	/*
+	 * No charge limit until userspace sets one. Before the registration:
+	 * its uevent is what udev writes the thresholds on.
+	 */
+	chg->limit_end = 100;
+
 	psy_cfg.fwnode = dev_fwnode(dev);
 	psy_cfg.drv_data = chg;
 	chg->psy = devm_power_supply_register(dev, &max77759_charger_desc,
@@ -1741,7 +1747,6 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	 * unregisters the notifier before it cancels the work.
 	 */
 	chg->guard_band = -2;
-	chg->limit_end = 100;	/* no charge limit until userspace sets one */
 	ret = devm_delayed_work_autocancel(dev, &chg->guard_work, guard_work_item);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to initialize guard work\n");
