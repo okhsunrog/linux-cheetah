@@ -43,6 +43,24 @@ MODULE_PARM_DESC(default_ilim_ua,
 		 "Input current limit in uA for a source that advertises no current: used from probe until a tcpm-source reports, and for Type-C default power. 0 (default) keeps charging off in both cases. At most 900000.");
 
 /*
+ * The OTG boost's output current limit (CHG_CNFG_05 OTG_ILIM, 500 to 1500 mA
+ * in 100 mA steps). The port advertises 900 mA as a source (its PDO; Type-C
+ * default current on CC); 1000 mA leaves a margin over that for a sink's
+ * inrush, and is the chip's reset value (0x36: OTG_ILIM 6), which stock
+ * never changes for its OTG through the external boost (it writes 1500 mA
+ * only around fast role swap and wireless TX). Written at each boost enable,
+ * so whatever another OS or the bootloader left there does not count.
+ */
+#define CHG_CNFG_05_OTG_ILIM			GENMASK(3, 0)
+#define CHG_OTG_ILIM_MIN_UA			500000
+#define CHG_OTG_ILIM_MAX_UA			1500000
+
+static unsigned int otg_ilim_ua = 1000000;
+module_param(otg_ilim_ua, uint, 0644);
+MODULE_PARM_DESC(otg_ilim_ua,
+		 "OTG boost current limit in uA, 500000-1500000 in 100000 steps (rounded down), written at each boost enable; 0 keeps the chip's setting. Default 1000000.");
+
+/*
  * Battery temperature guard: the step-charging policy of the stock phone
  * (Google's google,battery node on gs201 phones: chg-temp-limits,
  * chg-cv-limits, chg-cc-limits; the tier switching of msc_logic() in
@@ -176,6 +194,11 @@ static const struct linear_range chg_cv_prm_ranges[] = {
 	LINEAR_RANGE(4000, 0x0, 0x32, 10),
 };
 
+/* OTG boost output current limits (in uA); selector 0 is "no limit" */
+static const struct linear_range otg_ilim_ranges[] = {
+	LINEAR_RANGE(CHG_OTG_ILIM_MIN_UA, 0x1, 0xB, 100000),
+};
+
 /* USB input current limits (in uA) */
 static const struct linear_range chgin_ilim_ranges[] = {
 	LINEAR_RANGE(100000, 0x3, 0x7F, 25000),
@@ -207,6 +230,7 @@ struct max77759_charger {
 	bool limit_hold;	/* held at the end threshold */
 	bool user_hold;		/* CHARGE_BEHAVIOUR inhibit-charge from userspace */
 	bool bypass;	/* another charger feeds the battery: buck and charger off */
+	bool otg_stopped;	/* unbind or shutdown: no OTG boost any more */
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
 	/* Thermal limit, THERM_LEVELS = charging off */
@@ -768,12 +792,13 @@ static int charger_write_mode(struct max77759_charger *chg,
 				  MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode);
 }
 
-static int charger_set_mode(struct max77759_charger *chg,
-			    enum max77759_chgr_mode mode)
+/* Under chg->lock */
+static int __charger_set_mode(struct max77759_charger *chg,
+			      enum max77759_chgr_mode mode)
 {
 	int ret;
 
-	guard(mutex)(&chg->lock);
+	lockdep_assert_held(&chg->lock);
 
 	if (chg->mode == mode)
 		return 0;
@@ -792,6 +817,31 @@ static int charger_set_mode(struct max77759_charger *chg,
 
 	chg->mode = mode;
 	return 0;
+}
+
+static int charger_set_mode(struct max77759_charger *chg,
+			    enum max77759_chgr_mode mode)
+{
+	guard(mutex)(&chg->lock);
+
+	return __charger_set_mode(chg, mode);
+}
+
+/*
+ * The mode for what the Type-C port reports on its input side (a source
+ * there or none): the OTG boost belongs to the chgin-otg regulator, and
+ * only its consumer turns it off. A notification while we source VBUS (a
+ * port reset, a current limit change) must not take VBUS away under it.
+ */
+static int charger_set_input_mode(struct max77759_charger *chg,
+				  enum max77759_chgr_mode mode)
+{
+	guard(mutex)(&chg->lock);
+
+	if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
+		return 0;
+
+	return __charger_set_mode(chg, mode);
 }
 
 /*
@@ -883,11 +933,76 @@ static const struct thermal_cooling_device_ops therm_cdev_ops = {
 	.set_cur_state = therm_set_cur_state,
 };
 
+static int chgin_otg_set_ilim(struct max77759_charger *chg)
+{
+	unsigned int ua = READ_ONCE(otg_ilim_ua);
+	u32 regval;
+	bool found;
+	int ret;
+
+	if (!ua)
+		return 0;
+
+	ua = clamp(ua, CHG_OTG_ILIM_MIN_UA, CHG_OTG_ILIM_MAX_UA);
+	ret = linear_range_get_selector_low_array(otg_ilim_ranges,
+						  ARRAY_SIZE(otg_ilim_ranges),
+						  ua, &regval, &found);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_05,
+				 CHG_CNFG_05_OTG_ILIM, regval);
+	if (ret)
+		return ret;
+
+	linear_range_get_value_array(otg_ilim_ranges, ARRAY_SIZE(otg_ilim_ranges),
+				     regval, &ua);
+	dev_info(chg->dev, "OTG boost, current limit %u mA\n", ua / 1000);
+	return 0;
+}
+
+/*
+ * The boost only from a port with nothing on its input: the port controller
+ * sources VBUS only once it has read vSafe0V, so an input here means that
+ * something else feeds VBUS. With none, a charging mode is left over from
+ * before (the probe's default_ilim_ua start, a source that went without a
+ * notification): the charger goes off first, as the boost may only come from
+ * off.
+ */
 static int enable_chgin_otg(struct regulator_dev *rdev)
 {
 	struct max77759_charger *chg = rdev_get_drvdata(rdev);
+	int input, ret;
 
-	return charger_set_mode(chg, MAX77759_CHGR_MODE_OTG_BOOST_ON);
+	guard(mutex)(&chg->lock);
+
+	if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
+		return 0;
+	if (chg->otg_stopped)
+		return -ESHUTDOWN;
+
+	input = charger_input_valid(chg);
+	if (input < 0)
+		return input;
+	if (input) {
+		dev_err(chg->dev, "OTG boost refused: an input is on CHGIN (mode %#x)\n",
+			chg->mode);
+		return -EBUSY;
+	}
+
+	if (chg->mode != MAX77759_CHGR_MODE_OFF) {
+		dev_info(chg->dev, "mode %#x with no input: off for the OTG boost\n",
+			 chg->mode);
+		ret = __charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+		if (ret)
+			return ret;
+	}
+
+	ret = chgin_otg_set_ilim(chg);
+	if (ret)
+		return ret;
+
+	return __charger_set_mode(chg, MAX77759_CHGR_MODE_OTG_BOOST_ON);
 }
 
 static int disable_chgin_otg(struct regulator_dev *rdev)
@@ -911,6 +1026,31 @@ static const struct regulator_ops chgin_otg_reg_ops = {
 	.disable = disable_chgin_otg,
 	.is_enabled = chgin_otg_status,
 };
+
+/*
+ * The boost off for good when the driver goes (unbind, reboot, power off,
+ * kexec): the charger keeps its mode across an AP reset, and nothing must
+ * be left sourcing VBUS with no driver or kernel behind it. The port
+ * controller may still hold the regulator; a later enable is refused.
+ */
+static void chgin_otg_stop(struct max77759_charger *chg, const char *why)
+{
+	guard(mutex)(&chg->lock);
+
+	chg->otg_stopped = true;
+	if (chg->mode != MAX77759_CHGR_MODE_OTG_BOOST_ON)
+		return;
+
+	if (__charger_set_mode(chg, MAX77759_CHGR_MODE_OFF))
+		dev_err(chg->dev, "%s: OTG boost could not be turned off\n", why);
+	else
+		dev_info(chg->dev, "%s: OTG boost off\n", why);
+}
+
+static void chgin_otg_release(void *data)
+{
+	chgin_otg_stop(data, "unbind");
+}
 
 static const struct regulator_desc chgin_otg_reg_desc = {
 	.name = "chgin-otg",
@@ -1222,9 +1362,9 @@ static void psy_work_item(struct work_struct *work)
 			goto err;
 		}
 
-		charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
+		charger_set_input_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
 	} else {
-		charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+		charger_set_input_mode(chg, MAX77759_CHGR_MODE_OFF);
 	}
 
 	scoped_guard(mutex, &chg->retry_lock) {
@@ -1238,7 +1378,7 @@ static void psy_work_item(struct work_struct *work)
 	return;
 
 err:
-	charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+	charger_set_input_mode(chg, MAX77759_CHGR_MODE_OFF);
 	scoped_guard(mutex, &chg->retry_lock) {
 		if (chg->psy_work_retry_cnt >= MAX_NUM_RETRIES) {
 			dev_err(chg->dev, "chg psy work failed, giving up\n");
@@ -1302,14 +1442,17 @@ static int max77759_charger_start_default(struct max77759_charger *chg)
 	return charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
 }
 
-/* On unbind, leave charging on instead of in whatever state we had. */
+/*
+ * On unbind, leave charging on instead of in whatever state we had. The
+ * OTG boost is off by now (chgin_otg_release()); a boost that would not
+ * turn off gets another try here.
+ */
 static void max77759_charger_leave_charging(void *data)
 {
 	struct max77759_charger *chg = data;
 
 	scoped_guard(mutex, &chg->lock) {
-		if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON ||
-		    chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+		if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
 			return;
 	}
 
@@ -1751,6 +1894,11 @@ static int max77759_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(chg->chgin_otg_rdev),
 				     "Failed to register chgin otg regulator\n");
 
+	/* Released before the regulator: the boost is off when it goes */
+	ret = devm_add_action_or_reset(dev, chgin_otg_release, chg);
+	if (ret)
+		return ret;
+
 	ret = devm_delayed_work_autocancel(dev, &chg->psy_work, psy_work_item);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to initialize psy work\n");
@@ -1831,6 +1979,14 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void max77759_charger_shutdown(struct platform_device *pdev)
+{
+	struct max77759_charger *chg = platform_get_drvdata(pdev);
+
+	if (chg)
+		chgin_otg_stop(chg, "shutdown");
+}
+
 static const struct platform_device_id max77759_charger_id[] = {
 	{ .name = "max77759-charger" },
 	{ }
@@ -1844,6 +2000,7 @@ static struct platform_driver max77759_charger_driver = {
 		.dev_groups = max77759_charger_groups,
 	},
 	.probe = max77759_charger_probe,
+	.shutdown = max77759_charger_shutdown,
 	.id_table = max77759_charger_id,
 };
 module_platform_driver(max77759_charger_driver);
