@@ -24,13 +24,40 @@ accumulators when a value is read and at least ``update_interval``
 milliseconds have passed since the last latch, and every 30 minutes so
 that the sample counter never saturates.
 
+The energy of a window is its average power times its length, i.e. the
+sample rate is measured from the sample count, as Google's driver does: the
+PMIC's clock is only good to 12.5%. A window with fewer than 20 samples, a
+slow latch, or a rate outside 7/8 to 9/8 of 125 Hz (a meter that was stopped
+or reset meanwhile) is counted at the nominal rate, i.e. only the samples
+taken count.
+
 The meter can get stuck, with a saturated sample count and latched values
-that no longer change; turning it off and on does not help. The driver
-therefore resets it (the software reset bit in the PMIC's meter trim
-block) before configuring it at probe, and resets and reconfigures it
-whenever a latch returns a saturated count or more samples than the time
-since the previous latch allows. That window is dropped: the energy
-counters skip it and the power averages keep their previous value.
+that no longer change; turning it off and on does not help. Its software
+reset (a bit in the PMIC's meter trim block) recovers it. The driver resets
+the meter when a latch returns a saturated count, more samples than the time
+since the previous latch allows, or the same values as the previous latch,
+at most once per ten minutes; that window is dropped. It does not reset the
+meter at probe unless the ``reset_at_probe`` module parameter is set, because
+on S2MPG13 the same reset restarts the NTC thermistor engine (s2mpg13-adc),
+which also carries the PMIC's own over-temperature shutdown. Around a reset
+of the S2MPG13 the NTC thresholds, sample rate and channel enables are read,
+and written back should the reset have changed them.
+
+The other way round, s2mpg13-adc resets and stops the meter when it
+restarts the NTC engine. Every latch therefore reads the meter configuration
+back (CTRL1 to MUXSEL11) and writes it again when it differs; that window is
+dropped.
+
+A window longer than the sample counter's range (about 2 hours, e.g. a long
+suspend) saturates it; it is dropped as well.
+
+Debugfs
+-------
+
+``/sys/kernel/debug/s2mpg1[23]-meter/stats`` has the number of latches, the
+count, length and measured rate of the last window, and how many windows
+were counted at the nominal rate, short of samples, dropped, and how often
+the configuration was restored or the meter reset.
 
 Sysfs entries
 -------------
