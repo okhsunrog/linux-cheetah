@@ -1414,10 +1414,18 @@ static void brcmf_pcie_poll_worker(struct work_struct *work)
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
 		return;
 
-	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
-	if (status & devinfo->reginfo->int_d2h_db)
-		brcmf_dbg(PCIE, "poll: mailboxint 0x%08x pending without an interrupt\n",
-			  status);
+	/*
+	 * With DMA'd indices the rings are in host memory, and a register
+	 * read would take the link out of L1 every 10 ms: read the status
+	 * only for the debug message.
+	 */
+	if (BRCMF_PCIE_ON()) {
+		status = brcmf_pcie_read_reg32(devinfo,
+					       devinfo->reginfo->mailboxint);
+		if (status & devinfo->reginfo->int_d2h_db)
+			brcmf_dbg(PCIE, "poll: mailboxint 0x%08x pending without an interrupt\n",
+				  status);
+	}
 	brcmf_pcie_rx_process(devinfo);
 
 	left = READ_ONCE(devinfo->poll_left);
