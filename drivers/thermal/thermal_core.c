@@ -598,6 +598,26 @@ monitor:
 	monitor_thermal_zone(tz);
 }
 
+/*
+ * A disabled zone isn't updated any more, so drop its cooling votes: else
+ * its cooling devices stay at the state it last asked for until it is
+ * enabled again. Called with the zone locked.
+ */
+static void thermal_zone_release_cdevs(struct thermal_zone_device *tz)
+{
+	struct thermal_instance *instance;
+	struct thermal_trip_desc *td;
+
+	for_each_trip_desc(tz, td) {
+		list_for_each_entry(instance, &td->thermal_instances, trip_node) {
+			if (instance->target == THERMAL_NO_TARGET)
+				continue;
+			instance->target = THERMAL_NO_TARGET;
+			thermal_cdev_update_nocheck(instance->cdev);
+		}
+	}
+}
+
 static int thermal_zone_device_set_mode(struct thermal_zone_device *tz,
 					enum thermal_device_mode mode)
 {
@@ -613,7 +633,10 @@ static int thermal_zone_device_set_mode(struct thermal_zone_device *tz,
 	if (ret)
 		return ret;
 
-	__thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+	if (mode == THERMAL_DEVICE_DISABLED)
+		thermal_zone_release_cdevs(tz);
+	else
+		__thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
 
 	if (mode == THERMAL_DEVICE_ENABLED)
 		thermal_notify_tz_enable(tz);
