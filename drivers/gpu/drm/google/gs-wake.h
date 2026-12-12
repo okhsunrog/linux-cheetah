@@ -27,6 +27,8 @@ enum gs_wake_event {
 	GS_WAKE_PLANE,
 	GS_WAKE_TIMEOUT,
 	GS_WAKE_TX,
+	GS_WAKE_TE_WAIT,
+	GS_WAKE_TE_EDGE,
 };
 
 struct gs_wake_sample {

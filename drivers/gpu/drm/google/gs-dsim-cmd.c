@@ -26,6 +26,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -201,6 +202,8 @@ static void gs_dsim_record_tx(struct gs_dsim *dsim, const struct mipi_dsi_msg *m
 
 static const char * const gs_wake_names[] = {
 	[GS_WAKE_SLEEP] = "sleep_begin",
+	[GS_WAKE_TE_WAIT] = "sleep_te_wait",
+	[GS_WAKE_TE_EDGE] = "sleep_te_edge",
 	[GS_WAKE_ASLEEP] = "sleep_end",
 	[GS_WAKE_PREPARE] = "prepare_begin",
 	[GS_WAKE_PREPARED] = "prepare_end",
@@ -745,17 +748,18 @@ int gs_dsim_set_refresh_rate(struct gs_dsim *dsim, unsigned int hz)
 EXPORT_SYMBOL_GPL(gs_dsim_set_refresh_rate);
 
 /**
- * gs_dsim_panel_sleep - switch the panel off and put it to sleep
+ * gs_dsim_panel_sleep_sync - switch the panel off and put it to sleep
  * @dsim: the DSIM
+ * @wait_te: optional bounded wait for the next TE rise at 60 Hz
+ * @data: private argument for @wait_te
  *
- * Display off, sleep in and reset (drm_panel_disable() and
- * drm_panel_unprepare()). The panel loses its registers; only
- * gs_dsim_panel_wake() brings it back. The caller has stopped DECON from
- * sending frames, and has the link at the panel's cold-start rate.
+ * The caller has stopped DECON from sending frames and switched the link
+ * to the panel's cold-start rate. Hold panel_lock across the wait to keep
+ * rate changes out of the display-off to sleep-in interval.
  *
  * Return: 0, or a negative error code with the panel left on.
  */
-int gs_dsim_panel_sleep(struct gs_dsim *dsim)
+int gs_dsim_panel_sleep_sync(struct gs_dsim *dsim, int (*wait_te)(void *), void *data)
 {
 	guard(mutex)(&dsim->panel_lock);
 	if (!dsim->panel)
@@ -765,6 +769,18 @@ int gs_dsim_panel_sleep(struct gs_dsim *dsim)
 
 	gs_dsim_wake_event(dsim, GS_WAKE_SLEEP, dsim->rate ? dsim->rate->hz : 0);
 	drm_panel_disable(dsim->panel);
+	/* BOE panels can share the same DT compatible. Check the bound driver. */
+	if (wait_te && !dsim->panel->enabled && dsim->rate && dsim->rate->hz == 60 &&
+	    !strcmp(dev_driver_string(dsim->panel->dev), "panel-samsung-s6e3hc4")) {
+		int ret;
+
+		gs_dsim_wake_event(dsim, GS_WAKE_TE_WAIT, 0);
+		ret = wait_te(data);
+		gs_dsim_wake_event(dsim, GS_WAKE_TE_EDGE, ret);
+		/* Google's 60 Hz TE width is 8400 us, with a 5% margin. */
+		if (!ret)
+			usleep_range(8820, 8830);
+	}
 	drm_panel_unprepare(dsim->panel);
 	gs_dsim_wake_event(dsim, GS_WAKE_ASLEEP, dsim->panel->prepared ? -EIO : 0);
 	if (dsim->panel->prepared) {
@@ -773,6 +789,12 @@ int gs_dsim_panel_sleep(struct gs_dsim *dsim)
 	}
 
 	return 0;
+}
+EXPORT_SYMBOL_GPL(gs_dsim_panel_sleep_sync);
+
+int gs_dsim_panel_sleep(struct gs_dsim *dsim)
+{
+	return gs_dsim_panel_sleep_sync(dsim, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(gs_dsim_panel_sleep);
 
