@@ -17,6 +17,7 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/device.h>
@@ -26,6 +27,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
@@ -94,6 +96,7 @@ struct s6e3hc4 {
 	/* asleep with its supplies on and out of reset (soft_sleep) */
 	bool soft_asleep;
 	bool inherited;
+	struct dentry *debugfs;
 };
 
 static const struct regulator_bulk_data s6e3hc4_supplies[] = {
@@ -134,6 +137,117 @@ static void s6e3hc4_lhbm_stop(struct s6e3hc4 *ctx);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xe4, 0x00, 0x2c, 0x2c, 0x82, 0x00, 0x00)
 #define s6e3hc4_freq_update(ctx) \
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xf7, 0x0f)
+
+/*
+ * Read back the DDIC, not the driver's cached settings. Keep the usual
+ * status queries independent of the Samsung level 2 command sequence.
+ * Only select offsets we already program during init, display on or
+ * refresh rate changes. The register bytes need not echo the writes.
+ */
+struct s6e3hc4_reg {
+	const char *name;
+	u8 cmd;
+	u8 len;
+	u16 offset;
+};
+
+static const struct s6e3hc4_reg s6e3hc4_status_regs[] = {
+	{ "power_mode", MIPI_DCS_GET_POWER_MODE, 1 },
+	{ "brightness", MIPI_DCS_GET_DISPLAY_BRIGHTNESS, 2 },
+	{ "control_display", MIPI_DCS_GET_CONTROL_DISPLAY, 1 },
+	{ "display_mode", MIPI_DCS_GET_DISPLAY_MODE, 1 },
+	{ "signal_mode", MIPI_DCS_GET_SIGNAL_MODE, 1 },
+	{ "diagnostic", MIPI_DCS_GET_DIAGNOSTIC_RESULT, 1 },
+	{ "display_status", MIPI_DCS_GET_DISPLAY_STATUS, 4 },
+};
+
+static const struct s6e3hc4_reg s6e3hc4_vendor_regs[] = {
+	{ "irc", 0x92, 1, 0x019b },
+	{ "sp", 0x68, 6, 0x02f3 },
+	{ "rate_raw", 0x60, 1 },
+	{ "te", 0xb9, 1 },
+	{ "drive", 0xbd, 5 },
+	{ "drive_table", 0xbd, 8, 0x001e },
+	{ "black_insertion", 0xbb, 6 },
+	{ "toggle", 0x94, 4, 0x0058 },
+	{ "vlin1", 0xb1, 1, 0x0012 },
+	{ "vgh", 0xf4, 5, 0x000e },
+	{ "vreg", 0xf4, 5, 0x0031 },
+	{ "amp", 0xf4, 1, 0x004f },
+};
+
+static int s6e3hc4_dump_regs(struct seq_file *s, const struct s6e3hc4_reg *regs,
+			     size_t count, bool vendor)
+{
+	struct s6e3hc4 *ctx = s->private;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 data[8];
+	size_t i;
+	int ret = 0;
+
+	guard(mutex)(&ctx->lock);
+	if (!ctx->prepared || ctx->display_off || ctx->pixel_off)
+		return -EHOSTDOWN;
+
+	if (vendor) {
+		s6e3hc4_unlock_lvl2(&dsi_ctx);
+		ret = dsi_ctx.accum_err;
+	}
+
+	for (i = 0; !ret && i < count; i++) {
+		const struct s6e3hc4_reg *reg = &regs[i];
+
+		if (WARN_ON_ONCE(reg->len > sizeof(data))) {
+			ret = -EINVAL;
+			break;
+		}
+
+		if (reg->offset) {
+			mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb0, reg->offset >> 8,
+							 reg->offset & 0xff, reg->cmd);
+			if (dsi_ctx.accum_err) {
+				ret = dsi_ctx.accum_err;
+				break;
+			}
+		}
+
+		ret = mipi_dsi_dcs_read(ctx->dsi, reg->cmd, data, reg->len);
+		if (ret != reg->len) {
+			dev_warn_ratelimited(&ctx->dsi->dev,
+					     "read %s: got %d, expected %u bytes\n",
+					     reg->name, ret, reg->len);
+			if (ret >= 0)
+				ret = -EIO;
+			break;
+		}
+		seq_printf(s, "%s %02x:%04x %*phN\n", reg->name, reg->cmd,
+			   reg->offset, reg->len, data);
+		ret = 0;
+	}
+
+	if (vendor) {
+		/* Even a failed selector or read must not skip the lock. */
+		dsi_ctx.accum_err = 0;
+		s6e3hc4_lock_lvl2(&dsi_ctx);
+		if (dsi_ctx.accum_err)
+			dev_err_ratelimited(&ctx->dsi->dev, "failed to lock level 2: %d\n",
+					    dsi_ctx.accum_err);
+	}
+
+	return ret ?: dsi_ctx.accum_err;
+}
+
+static int s6e3hc4_status_show(struct seq_file *s, void *unused)
+{
+	return s6e3hc4_dump_regs(s, s6e3hc4_status_regs, ARRAY_SIZE(s6e3hc4_status_regs), false);
+}
+DEFINE_SHOW_ATTRIBUTE(s6e3hc4_status);
+
+static int s6e3hc4_vendor_show(struct seq_file *s, void *unused)
+{
+	return s6e3hc4_dump_regs(s, s6e3hc4_vendor_regs, ARRAY_SIZE(s6e3hc4_vendor_regs), true);
+}
+DEFINE_SHOW_ATTRIBUTE(s6e3hc4_vendor);
 
 static void s6e3hc4_reset(struct s6e3hc4 *ctx)
 {
@@ -989,6 +1103,10 @@ static int s6e3hc4_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
 	}
 
+	ctx->debugfs = debugfs_create_dir(dev_name(dev), NULL);
+	debugfs_create_file("panel_status", 0400, ctx->debugfs, ctx, &s6e3hc4_status_fops);
+	debugfs_create_file("panel_vendor", 0400, ctx->debugfs, ctx, &s6e3hc4_vendor_fops);
+
 	dev_info(dev, "%s\n", handover ? "taken over from the bootloader" :
 		 "held in reset");
 
@@ -1000,6 +1118,7 @@ static void s6e3hc4_remove(struct mipi_dsi_device *dsi)
 	struct s6e3hc4 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	debugfs_remove(ctx->debugfs);
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
 		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
