@@ -65,7 +65,7 @@ MODULE_PARM_DESC(allow_lhbm,
 static bool soft_sleep = true;
 module_param(soft_sleep, bool, 0644);
 MODULE_PARM_DESC(soft_sleep,
-		 "Sleep the panel on unprepare without removing its supplies or resetting it (default: on)");
+		 "Keep power and skip reset after the first native init (default: on)");
 
 struct s6e3hc4 {
 	struct drm_panel panel;
@@ -93,6 +93,7 @@ struct s6e3hc4 {
 	bool lhbm;
 	/* asleep with its supplies on and out of reset (soft_sleep) */
 	bool soft_asleep;
+	bool inherited;
 };
 
 static const struct regulator_bulk_data s6e3hc4_supplies[] = {
@@ -468,6 +469,7 @@ static int s6e3hc4_prepare(struct drm_panel *panel)
 	}
 
 	/* the reset cleared these; display on comes with enable */
+	ctx->inherited = false;
 	ctx->prepared = true;
 	ctx->display_off = true;
 	ctx->pixel_off = false;
@@ -518,10 +520,17 @@ static int s6e3hc4_unprepare(struct drm_panel *panel)
 
 	/* only prepare() brings it back */
 	ctx->prepared = false;
-	if (READ_ONCE(soft_sleep) && !dsi_ctx.accum_err) {
+	/*
+	 * Sleep in/out can preserve a bootloader panel state that crushes
+	 * shadows even with DQE bypassed. Reset once on the first blank,
+	 * then keep the flash-free sleep path for normal screen off/on.
+	 */
+	if (!ctx->inherited && READ_ONCE(soft_sleep) && !dsi_ctx.accum_err) {
 		ctx->soft_asleep = true;
 		return 0;
 	}
+	if (ctx->inherited)
+		dev_info(&ctx->dsi->dev, "resetting inherited panel state on first blank\n");
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(s6e3hc4_supplies), ctx->supplies);
 
@@ -922,6 +931,7 @@ static int s6e3hc4_probe(struct mipi_dsi_device *dsi)
 		 * driver's drm_panel_disable()/unprepare() reach it.
 		 */
 		ctx->prepared = true;
+		ctx->inherited = true;
 		ctx->panel.prepared = true;
 		ctx->panel.enabled = true;
 	} else {
