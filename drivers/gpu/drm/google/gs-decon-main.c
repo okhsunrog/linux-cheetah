@@ -348,6 +348,8 @@ struct gs_decon_soc_data {
 	bool floors_optional;
 	/* floors at 60 Hz too: MIF devfreq goes below what 60 Hz needs */
 	bool floors_60hz;
+	/* a devfreq driver sets MIF's rate; without one, put the probe rate back */
+	bool mif_devfreq;
 	/* hold the boot framebuffer's aperture after evicting simpledrm */
 	bool hold_boot_fb;
 	/* a VT switch around system sleep only with the fbdev console */
@@ -363,6 +365,7 @@ static const struct gs_decon_soc_data gs201_decon_data = {
 	.source_offset_reg = RDMA_SRC_OFFSET,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(SHD_REG_UP_REQ_ALL_WIN),
 	.floors_60hz = true,
+	.mif_devfreq = true,
 	.frames_on_change = true,
 };
 
@@ -435,6 +438,8 @@ struct gs_decon {
 
 	/* optional ACPM DVFS domains, floors while frames go out */
 	struct clk *mif;
+	/* MIF at probe, put back when a floor goes without MIF devfreq */
+	unsigned long mif_rest;
 	struct clk *disp;
 	unsigned long disp_boot;
 	/* serialises floor changes, and protects floor_hz to disp_rate */
@@ -1057,6 +1062,17 @@ static void gs_decon_apply_floors(struct gs_decon *dc, unsigned int hz)
 		ret = clk_set_min_rate(dc->mif, mif);
 		if (ret)
 			dev_warn(dc->dev, "MIF floor %lu Hz: %d\n", mif, ret);
+		/*
+		 * Without MIF devfreq nothing else votes on MIF, so it would
+		 * stay at the 120 Hz floor after every 120 Hz stint.
+		 */
+		if (!mif && !dc->soc->mif_devfreq && dc->mif_rest &&
+		    clk_get_rate(dc->mif) > dc->mif_rest) {
+			ret = clk_set_rate(dc->mif, dc->mif_rest);
+			if (ret)
+				dev_warn(dc->dev, "MIF back to %lu Hz: %d\n",
+					 dc->mif_rest, ret);
+		}
 		dc->floor_mif = mif;
 	}
 
@@ -2267,8 +2283,10 @@ static int gs_decon_probe(struct platform_device *pdev)
 	dc->disp = devm_clk_get_optional(dev, "disp");
 	if (IS_ERR(dc->disp))
 		return dev_err_probe(dev, PTR_ERR(dc->disp), "disp clock\n");
-	if (dc->mif)
-		dev_info(dev, "MIF at %lu Hz\n", clk_get_rate(dc->mif));
+	if (dc->mif) {
+		dc->mif_rest = clk_get_rate(dc->mif);
+		dev_info(dev, "MIF at %lu Hz\n", dc->mif_rest);
+	}
 	if (dc->disp) {
 		dc->disp_boot = clk_get_rate(dc->disp);
 		dev_info(dev, "DISP at %lu Hz\n", dc->disp_boot);
