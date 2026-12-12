@@ -3452,6 +3452,16 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 			bphy_err(drvr, "error (%d)\n", err);
 	}
 
+	/*
+	 * cfg80211 passes -1 unless user space set a timeout (wireless
+	 * extensions only). Keep the firmware's return-to-sleep time then,
+	 * as Broadcom's own driver does, instead of the 2 s maximum the
+	 * conversion to u32 would clamp it to: that keeps the radio awake
+	 * for 2 s after every frame.
+	 */
+	if (timeout < 0)
+		goto done;
+
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
 	if (err)
