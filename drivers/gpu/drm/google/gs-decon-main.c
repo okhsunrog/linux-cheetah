@@ -64,6 +64,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -651,6 +652,10 @@ static void gs_decon_request_locked(struct gs_decon *dc, bool color)
 	dc->flip_mask = dc->soc->shadow_update_mask;
 	if (color)
 		dc->flip_mask |= GS_DQE_SHADOW;
+	if (color && dc->dqe.cgc_pending) {
+		dc->flip_mask |= GS_CGC_SHADOW;
+		dc->dqe.cgc_pending = false;
+	}
 	writel(readl(dc->regs + DECON_SHD_REG_UP_REQ) | dc->flip_mask,
 	       dc->regs + DECON_SHD_REG_UP_REQ);
 	dc->flip_pending = true;
@@ -1057,6 +1062,7 @@ static void gs_decon_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	/* only called for an active CRTC (DRM_PLANE_COMMIT_ACTIVE_ONLY) */
 	gs_decon_set_rate(dc, drm_mode_vrefresh(&new->mode));
+	gs_dqe_prepare(&dc->dqe, drm_atomic_get_old_crtc_state(state, crtc), new);
 }
 
 static void gs_decon_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -1143,13 +1149,94 @@ static const struct drm_crtc_helper_funcs gs_decon_crtc_helper_funcs = {
 	.atomic_disable = gs_decon_crtc_atomic_disable,
 };
 
+static void gs_crtc_destroy_state(struct drm_crtc *crtc, struct drm_crtc_state *base)
+{
+	struct gs_crtc_state *state = gs_state(base);
+
+	drm_property_blob_put(state->gamma_matrix);
+	drm_property_blob_put(state->cgc);
+	__drm_atomic_helper_crtc_destroy_state(base);
+	kfree(state);
+}
+
+static void gs_crtc_reset(struct drm_crtc *crtc)
+{
+	struct gs_crtc_state *state;
+
+	if (crtc->state)
+		gs_crtc_destroy_state(crtc, crtc->state);
+	state = kzalloc_obj(*state);
+	__drm_atomic_helper_crtc_reset(crtc, state ? &state->base : NULL);
+}
+
+static struct drm_crtc_state *gs_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct gs_crtc_state *copy;
+
+	copy = kmemdup(gs_state(crtc->state), sizeof(*copy), GFP_KERNEL);
+	if (!copy)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &copy->base);
+	if (copy->gamma_matrix)
+		drm_property_blob_get(copy->gamma_matrix);
+	if (copy->cgc)
+		drm_property_blob_get(copy->cgc);
+	return &copy->base;
+}
+
+static int gs_crtc_set_prop(struct drm_crtc *crtc, struct drm_crtc_state *base,
+			    struct drm_property *prop, u64 value)
+{
+	struct gs_dqe *q = &drm_to_decon(crtc->dev)->dqe;
+	struct gs_crtc_state *state = gs_state(base);
+	struct drm_property_blob **dst;
+	bool changed = false;
+	size_t size;
+	int ret;
+
+	if (prop == q->gamma_matrix) {
+		dst = &state->gamma_matrix;
+		size = sizeof(struct drm_color_ctm);
+	} else if (prop == q->cgc) {
+		dst = &state->cgc;
+		size = GS_CGC_POINTS * sizeof(struct drm_color_lut);
+	} else {
+		return -EINVAL;
+	}
+
+	ret = drm_property_replace_blob_from_id(crtc->dev, dst, value, size,
+						-1, -1, &changed);
+	base->color_mgmt_changed |= changed;
+	return ret;
+}
+
+static int gs_crtc_get_prop(struct drm_crtc *crtc, const struct drm_crtc_state *base,
+			    struct drm_property *prop, u64 *value)
+{
+	struct gs_dqe *q = &drm_to_decon(crtc->dev)->dqe;
+	const struct gs_crtc_state *state = gs_state(base);
+	const struct drm_property_blob *blob;
+
+	if (prop == q->gamma_matrix)
+		blob = state->gamma_matrix;
+	else if (prop == q->cgc)
+		blob = state->cgc;
+	else
+		return -EINVAL;
+
+	*value = blob ? blob->base.id : 0;
+	return 0;
+}
+
 static const struct drm_crtc_funcs gs_decon_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	.reset = gs_crtc_reset,
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.atomic_duplicate_state = gs_crtc_duplicate_state,
+	.atomic_destroy_state = gs_crtc_destroy_state,
+	.atomic_get_property = gs_crtc_get_prop,
+	.atomic_set_property = gs_crtc_set_prop,
 	.enable_vblank = gs_decon_enable_vblank,
 	.disable_vblank = gs_decon_disable_vblank,
 };
@@ -1279,8 +1366,11 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&dc->crtc, &gs_decon_crtc_helper_funcs);
-	if (dc->dqe.mode >= GS_DQE_LUT)
-		drm_crtc_enable_color_mgmt(&dc->crtc, GS_DQE_POINTS, false, GS_DQE_POINTS);
+	if (dc->dqe.mode >= GS_DQE_LUT) {
+		ret = gs_dqe_init(&dc->dqe, &dc->crtc);
+		if (ret)
+			return ret;
+	}
 
 	ret = drm_encoder_init(drm, &dc->encoder, &gs_decon_encoder_funcs,
 			       DRM_MODE_ENCODER_DSI, NULL);
