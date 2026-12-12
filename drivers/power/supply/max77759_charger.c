@@ -54,6 +54,21 @@ MODULE_PARM_DESC(default_ilim_ua,
  * under the next tier's for GUARD_SWITCH_CNT readings. Not charging (no
  * source, or the load above it), the tier follows the voltage again.
  */
+/*
+ * Charge limit from boot: a udev rule writing the thresholds on the
+ * power supply's add uevent loses to the registration, which accepts
+ * writes only once it has sent that uevent (-ENODEV before).
+ */
+static unsigned int charge_start_threshold;
+module_param(charge_start_threshold, uint, 0444);
+MODULE_PARM_DESC(charge_start_threshold,
+		 "CHARGE_CONTROL_START_THRESHOLD at probe, in percent (default 0: 5 under the end)");
+
+static unsigned int charge_end_threshold = 100;
+module_param(charge_end_threshold, uint, 0444);
+MODULE_PARM_DESC(charge_end_threshold,
+		 "CHARGE_CONTROL_END_THRESHOLD at probe, in percent (default 100: no limit)");
+
 static bool temp_guard;
 module_param(temp_guard, bool, 0644);
 MODULE_PARM_DESC(temp_guard,
@@ -1689,11 +1704,9 @@ static int max77759_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to initialize retry_lock\n");
 
-	/*
-	 * No charge limit until userspace sets one. Before the registration:
-	 * its uevent is what udev writes the thresholds on.
-	 */
-	chg->limit_end = 100;
+	/* The charge limit from the module parameters, before the registration */
+	chg->limit_start = min(charge_start_threshold, 100U);
+	chg->limit_end = min(charge_end_threshold, 100U);
 
 	psy_cfg.fwnode = dev_fwnode(dev);
 	psy_cfg.drv_data = chg;
