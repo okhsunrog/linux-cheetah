@@ -50,6 +50,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -1022,6 +1023,7 @@ static int s2mpg12_meter_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	m->dev = dev;
+	platform_set_drvdata(pdev, m);
 	m->interval_ms = S2MPG12_INTERVAL_DEF_MS;
 
 	ret = devm_mutex_init(dev, &m->lock);
@@ -1083,6 +1085,50 @@ static int s2mpg12_meter_probe(struct platform_device *pdev)
 	return devm_add_action_or_reset(dev, s2mpg12_meter_debugfs_remove, dir);
 }
 
+/*
+ * Latch around system sleep, so that the time up to the suspend is one
+ * window and the sleep the next, counted at resume. The meter is expected
+ * to keep sampling while the SoC sleeps; if it does not, the sleep window
+ * is short of samples and counts only those. The driver does not wake the
+ * system to latch: a sleep longer than the counter's range (about two
+ * hours at 125 Hz) saturates it and is dropped.
+ */
+static int s2mpg12_meter_suspend(struct device *dev)
+{
+	struct s2mpg12_meter *m = dev_get_drvdata(dev);
+	int ret;
+
+	cancel_delayed_work_sync(&m->flush);
+
+	mutex_lock(&m->lock);
+	ret = s2mpg12_meter_latch(m);
+	mutex_unlock(&m->lock);
+	if (ret)
+		dev_warn(dev, "latching before suspend failed: %d\n", ret);
+
+	return 0;
+}
+
+static int s2mpg12_meter_resume(struct device *dev)
+{
+	struct s2mpg12_meter *m = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&m->lock);
+	ret = s2mpg12_meter_latch(m);
+	mutex_unlock(&m->lock);
+	if (ret)
+		dev_warn(dev, "latching after resume failed: %d\n", ret);
+
+	queue_delayed_work(system_power_efficient_wq, &m->flush,
+			   S2MPG12_FLUSH_PERIOD);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s2mpg12_meter_pm_ops, s2mpg12_meter_suspend,
+				s2mpg12_meter_resume);
+
 static const struct s2mpg12_meter_variant s2mpg12_variant = {
 	.name = "s2mpg12",
 	.res_pw = s2mpg12_res_pw,
@@ -1118,6 +1164,7 @@ static struct platform_driver s2mpg12_meter_driver = {
 	.driver = {
 		.name = "s2mpg12-meter",
 		.of_match_table = s2mpg12_meter_of_match,
+		.pm = pm_sleep_ptr(&s2mpg12_meter_pm_ops),
 	},
 	.probe = s2mpg12_meter_probe,
 	.id_table = s2mpg12_meter_id,
