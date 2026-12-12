@@ -193,6 +193,11 @@ module_param(screen_off, uint, 0644);
 MODULE_PARM_DESC(screen_off,
 		 "With the CRTC off: 0 = send black frames (default; with frames on change one), 1 = stop sending frames, 2 = also put the panel to sleep");
 
+static bool sleep_te;
+module_param(sleep_te, bool, 0644);
+MODULE_PARM_DESC(sleep_te,
+		 "GS201 S6E3HC4: wait for TE after Display Off before sending Sleep In");
+
 static bool fbdev;
 module_param(fbdev, bool, 0444);
 MODULE_PARM_DESC(fbdev,
@@ -1343,6 +1348,22 @@ static void gs_decon_restore_boot_trigger(struct gs_decon *dc)
 }
 
 /*
+ * The CRTC has already turned vblank off. The GS201 hardware counter still
+ * advances on TE while the frame trigger is masked. Observe one new edge
+ * without starting a frame or changing interrupt ownership. The caller has
+ * switched the link to 60 Hz. A timeout already spans a full frame.
+ */
+static int gs_decon_wait_sleep_te(void *data)
+{
+	struct gs_decon *dc = data;
+	u32 before = readl(dc->regs + DECON_HW_TE_CNT);
+	u32 now;
+
+	return readl_poll_timeout(dc->regs + DECON_HW_TE_CNT, now,
+				  (u16)now != (u16)before, 100, 20000);
+}
+
+/*
  * Screen off, after the black frame and the drop to 60 Hz: stop the
  * frames (screen_off >= 1), then display off, sleep in and reset
  * (screen_off >= 2). Undone by gs_decon_screen_on().
@@ -1362,7 +1383,10 @@ static void gs_decon_screen_off(struct gs_decon *dc)
 	if (mode < 2 || !dc->dsim || dc->hz != GS_DECON_BOOT_HZ)
 		return;
 
-	ret = gs_dsim_panel_sleep(dc->dsim);
+	if (dc->soc == &gs201_decon_data && READ_ONCE(sleep_te))
+		ret = gs_dsim_panel_sleep_sync(dc->dsim, gs_decon_wait_sleep_te, dc);
+	else
+		ret = gs_dsim_panel_sleep(dc->dsim);
 	if (ret) {
 		dev_err(dc->dev, "panel sleep failed: %d\n", ret);
 		return;
