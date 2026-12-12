@@ -43,6 +43,24 @@ MODULE_PARM_DESC(default_ilim_ua,
 		 "Input current limit in uA for a source that advertises no current: used from probe until a tcpm-source reports, and for Type-C default power. 0 (default) keeps charging off in both cases. At most 900000.");
 
 /*
+ * The OTG boost's output current limit (CHG_CNFG_05 OTG_ILIM, 500 to 1500 mA
+ * in 100 mA steps). The port advertises 900 mA as a source (its PDO; Type-C
+ * default current on CC); 1000 mA leaves a margin over that for a sink's
+ * inrush, and is the chip's reset value (0x36: OTG_ILIM 6), which stock
+ * never changes for its OTG through the external boost (it writes 1500 mA
+ * only around fast role swap and wireless TX). Written at each boost enable,
+ * so whatever another OS or the bootloader left there does not count.
+ */
+#define CHG_CNFG_05_OTG_ILIM			GENMASK(3, 0)
+#define CHG_OTG_ILIM_MIN_UA			500000
+#define CHG_OTG_ILIM_MAX_UA			1500000
+
+static unsigned int otg_ilim_ua = 1000000;
+module_param(otg_ilim_ua, uint, 0644);
+MODULE_PARM_DESC(otg_ilim_ua,
+		 "OTG boost current limit in uA, 500000-1500000 in 100000 steps (rounded down), written at each boost enable; 0 keeps the chip's setting. Default 1000000.");
+
+/*
  * Battery temperature guard: the step-charging policy of the stock phone
  * (Google's google,battery node on gs201 phones: chg-temp-limits,
  * chg-cv-limits, chg-cc-limits; the tier switching of msc_logic() in
@@ -174,6 +192,11 @@ static const struct linear_range chgcc_limit_ranges[] = {
 static const struct linear_range chg_cv_prm_ranges[] = {
 	LINEAR_RANGE(3800, 0x38, 0x39, 100),
 	LINEAR_RANGE(4000, 0x0, 0x32, 10),
+};
+
+/* OTG boost output current limits (in uA); selector 0 is "no limit" */
+static const struct linear_range otg_ilim_ranges[] = {
+	LINEAR_RANGE(CHG_OTG_ILIM_MIN_UA, 0x1, 0xB, 100000),
 };
 
 /* USB input current limits (in uA) */
@@ -910,6 +933,34 @@ static const struct thermal_cooling_device_ops therm_cdev_ops = {
 	.set_cur_state = therm_set_cur_state,
 };
 
+static int chgin_otg_set_ilim(struct max77759_charger *chg)
+{
+	unsigned int ua = READ_ONCE(otg_ilim_ua);
+	u32 regval;
+	bool found;
+	int ret;
+
+	if (!ua)
+		return 0;
+
+	ua = clamp(ua, CHG_OTG_ILIM_MIN_UA, CHG_OTG_ILIM_MAX_UA);
+	ret = linear_range_get_selector_low_array(otg_ilim_ranges,
+						  ARRAY_SIZE(otg_ilim_ranges),
+						  ua, &regval, &found);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_05,
+				 CHG_CNFG_05_OTG_ILIM, regval);
+	if (ret)
+		return ret;
+
+	linear_range_get_value_array(otg_ilim_ranges, ARRAY_SIZE(otg_ilim_ranges),
+				     regval, &ua);
+	dev_info(chg->dev, "OTG boost, current limit %u mA\n", ua / 1000);
+	return 0;
+}
+
 /*
  * The boost only from a port with nothing on its input: the port controller
  * sources VBUS only once it has read vSafe0V, so an input here means that
@@ -946,6 +997,10 @@ static int enable_chgin_otg(struct regulator_dev *rdev)
 		if (ret)
 			return ret;
 	}
+
+	ret = chgin_otg_set_ilim(chg);
+	if (ret)
+		return ret;
 
 	return __charger_set_mode(chg, MAX77759_CHGR_MODE_OTG_BOOST_ON);
 }
