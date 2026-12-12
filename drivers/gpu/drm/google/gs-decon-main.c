@@ -12,12 +12,17 @@
  *    also switches DPP0 from the bootloader's ARGB8888 to XRGB8888;
  *  - optionally drives DQE0 on GS201 (see the dqe parameter in gs-dqe.c);
  *  - counts frame start interrupts, which in command mode come once per
- *    panel TE pulse while the hardware trigger is unmasked, and reports
- *    them as vblanks, and completes page flips once the shadow update has
- *    been taken;
+ *    panel TE pulse while the hardware trigger is unmasked, and completes
+ *    page flips once the shadow update has been taken;
+ *  - on gs201, sends frames only on change (the frames parameter): the
+ *    trigger is unmasked for each shadow update request and masked again
+ *    once the frame that took it has started, and vblanks come from DECON's
+ *    TE interrupt, which runs while the trigger is masked; elsewhere, and
+ *    as a fallback, vblanks are the frame starts;
  *  - switches between 60 and 120 Hz without a modeset, through the DSIM
  *    driver (link timers and the panel, gs-dsim.h), with memory bus and
- *    display clock floors from the ACPM DVFS clocks at 120 Hz.
+ *    display clock floors from the ACPM DVFS clocks (on gs201 at 60 Hz
+ *    too, where the memory interface scales below the 60 Hz needs).
  *
  * It never stops DECON, never touches the DPU clocks or power domains, so
  * the DPU is never powered down under a running DECON. With the CRTC off
@@ -43,6 +48,7 @@
 #include <linux/aperture.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -51,6 +57,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
@@ -106,11 +113,17 @@
 #define DECON_INT_EN			0x0060
 #define INT_EN_FRAME_DONE		BIT(13)
 #define INT_EN_FRAME_START		BIT(12)
+#define INT_EN_EXTRA			BIT(4)
 #define INT_EN				BIT(0)
+/* the "extra" sources; the same bits in INT_EN_EXTRA and INT_PEND_EXTRA */
 #define DECON_INT_EN_EXTRA		0x0064
+#define EXTRA_TE_RISE			BIT(16)
+#define EXTRA_RESOURCE_CONFLICT		BIT(4)
+#define EXTRA_TIME_OUT			BIT(0)
 #define DECON_INT_PEND			0x0070
 #define INT_PEND_FRAME_DONE		BIT(13)
 #define INT_PEND_FRAME_START		BIT(12)
+#define INT_PEND_EXTRA			BIT(4)
 #define DECON_INT_PEND_EXTRA		0x0074
 #define DECON_BLD_BG_IMG_SIZE_PRI	0x0220
 
@@ -154,17 +167,11 @@
 /* More frame interrupts than this per second means one is stuck. */
 #define GS_DECON_IRQ_STORM		2000
 
+/* How long the TE interrupt self-test watches, with and without frames. */
+#define GS_DECON_TE_TEST_MS		50
+
 /* A rate switch starts right after a frame; one at 60 Hz takes 16.7 ms. */
 #define GS_DECON_FRAME_DONE_TIMEOUT_MS	50
-
-/*
- * Floors while the panel runs at 120 Hz (DISPLAY-PLAN.md D5.2): DPP0 then
- * reads 2.16 GB/s, and stock pairs 120 Hz with MIF 1352 MHz; DECON needs
- * 1440 * 3120 * 120 * 1.1 / 2 pixels per clock = 297 MHz, the 310 MHz
- * DISP level.
- */
-#define GS_DECON_MIF_FLOOR_HZ		1352000000UL
-#define GS_DECON_DISP_FLOOR_HZ		310000000UL
 
 enum gs_decon_stage {
 	GS_DECON_STAGE_READ,
@@ -184,12 +191,78 @@ MODULE_PARM_DESC(max_refresh, "Highest refresh rate to offer, 60 or 120 (default
 static unsigned int screen_off;
 module_param(screen_off, uint, 0644);
 MODULE_PARM_DESC(screen_off,
-		 "With the CRTC off: 0 = send black frames (default), 1 = stop sending frames, 2 = also put the panel to sleep");
+		 "With the CRTC off: 0 = send black frames (default; with frames on change one), 1 = stop sending frames, 2 = also put the panel to sleep");
 
 static bool fbdev;
 module_param(fbdev, bool, 0444);
 MODULE_PARM_DESC(fbdev,
 		 "Text console on the panel (replaces the boot splash with a console, default: off)");
+
+enum gs_decon_frames {
+	/* a frame on every TE pulse, as the bootloader leaves DECON */
+	GS_DECON_FRAMES_TE,
+	/* frames on change, and on every TE pulse while vblank is on */
+	GS_DECON_FRAMES_VBLANK,
+	/* frames on change only, vblank from the TE interrupt */
+	GS_DECON_FRAMES_CHANGE,
+};
+
+/*
+ * Read at each request and frame interrupt, so a change takes effect at
+ * the next frame; the vblank source changes when vblank is next enabled.
+ * The fbdev console takes part through dirty framebuffers: its writes
+ * become commits (gs_decon_dirty_mode_config_funcs).
+ */
+static unsigned int frames = GS_DECON_FRAMES_CHANGE;
+module_param(frames, uint, 0644);
+MODULE_PARM_DESC(frames,
+		 "gs201: 0 = a frame on every TE, 1 = frames on change, on every TE while vblank is on, 2 = frames on change only (default)");
+
+static int vblank_off_ms = 50;
+module_param(vblank_off_ms, int, 0644);
+MODULE_PARM_DESC(vblank_off_ms,
+		 "gs201: vblank interrupt off this long after its last user, from the next screen on (default 50; <= 0: DRM's vblankoffdelay)");
+
+/*
+ * Floors while frames go out, at 60 and 120 Hz, in kHz (DISPLAY-PLAN.md
+ * D5.2). DPP0 reads 1.08 GB/s at 60 Hz and 2.16 GB/s at 120 Hz. 1352 MHz is
+ * the lowest MIF level measured clean with the panel running at 60 Hz;
+ * stock pairs 120 Hz with it too. DECON needs 1440 * 3120 * hz * 1.1 / 2
+ * pixels per clock: 148 MHz at 60 Hz (the 267 MHz DISP level) and 297 MHz
+ * at 120 Hz (the 310 MHz level).
+ */
+static unsigned int mif_floor_khz[2] = { 1352000, 1352000 };
+module_param_array(mif_floor_khz, uint, NULL, 0644);
+MODULE_PARM_DESC(mif_floor_khz,
+		 "MIF floor in kHz while frames go out at 60 (gs201 only),120 Hz (default 1352000,1352000)");
+
+static unsigned int disp_floor_khz[2] = { 267000, 310000 };
+module_param_array(disp_floor_khz, uint, NULL, 0644);
+MODULE_PARM_DESC(disp_floor_khz,
+		 "DISP floor in kHz while frames go out at 60 (gs201 only),120 Hz (default 267000,310000)");
+
+/*
+ * With frames on change most of the time no frame goes out, and the floors
+ * only hold the memory interface and DECON up for nothing: drop them once
+ * no frame has gone out for floor_hold_ms, as Google's driver releases its
+ * bandwidth votes when DECON idles. The next update raises them again
+ * before its frame.
+ */
+static bool frame_floors = true;
+module_param(frame_floors, bool, 0644);
+MODULE_PARM_DESC(frame_floors,
+		 "gs201: floors only while frames go out (default), or all the time the CRTC is on");
+
+static unsigned int floor_hold_ms = 100;
+module_param(floor_hold_ms, uint, 0644);
+MODULE_PARM_DESC(floor_hold_ms,
+		 "gs201: keep the floors this long after the last frame, in ms (default 100)");
+
+/* Stock idles DISP at 134 MHz; the bootloader leaves it at 400 MHz. */
+static unsigned int disp_idle_khz;
+module_param(disp_idle_khz, uint, 0644);
+MODULE_PARM_DESC(disp_idle_khz,
+		 "gs201: DISP rate in kHz while no frames go out, e.g. 134000 (0 = leave DISP at its boot rate, default)");
 
 /*
  * The S6E3HC4 at 1440x3120, 60 and 120 Hz, as in Google's panel driver.
@@ -273,10 +346,16 @@ struct gs_decon_soc_data {
 	bool start_hw_trigger;
 	/* the bootloader leaves MIF and DISP above the 120 Hz floors */
 	bool floors_optional;
+	/* floors at 60 Hz too: MIF devfreq goes below what 60 Hz needs */
+	bool floors_60hz;
+	/* a devfreq driver sets MIF's rate; without one, put the probe rate back */
+	bool mif_devfreq;
 	/* hold the boot framebuffer's aperture after evicting simpledrm */
 	bool hold_boot_fb;
 	/* a VT switch around system sleep only with the fbdev console */
 	bool vt_switch_fbdev_only;
+	/* frames only on change, vblank from the TE interrupt */
+	bool frames_on_change;
 };
 
 static const struct gs_decon_soc_data gs201_decon_data = {
@@ -285,6 +364,9 @@ static const struct gs_decon_soc_data gs201_decon_data = {
 	.image_size_reg = RDMA_IMG_SIZE,
 	.source_offset_reg = RDMA_SRC_OFFSET,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(SHD_REG_UP_REQ_ALL_WIN),
+	.floors_60hz = true,
+	.mif_devfreq = true,
+	.frames_on_change = true,
 };
 
 /*
@@ -341,7 +423,9 @@ struct gs_decon {
 	void __iomem *dma;
 	int irq_fs;
 	int irq_fd;
+	int irq_extra;
 	u32 int_en_boot;
+	u32 int_en_extra_boot;
 	bool irqs_on;
 	u32 trig_con_boot;
 	bool trigger_started;
@@ -352,11 +436,22 @@ struct gs_decon {
 	u32 height;
 	u32 pitch;
 
-	/* optional ACPM DVFS domains, floors at 120 Hz */
+	/* optional ACPM DVFS domains, floors while frames go out */
 	struct clk *mif;
-	/* MIF before any 120 Hz floor, put back when the floor goes */
+	/* MIF at probe, put back when a floor goes without MIF devfreq */
 	unsigned long mif_rest;
 	struct clk *disp;
+	unsigned long disp_boot;
+	/* serialises floor changes, and protects floor_hz to disp_rate */
+	struct mutex floor_lock;
+	/* the rate the floors are up for; 0: down, no frames go out */
+	unsigned int floor_hz;
+	/* the last floors set, in Hz, and DISP's rate if set (disp_idle_khz) */
+	unsigned long floor_mif;
+	unsigned long floor_disp;
+	unsigned long disp_rate;
+	/* drops the floors once no frame has gone out for floor_hold_ms */
+	struct delayed_work floor_work;
 
 	/* the link and panel, for rate switching; NULL: 60 Hz only */
 	struct gs_dsim *dsim;
@@ -364,10 +459,31 @@ struct gs_decon {
 	unsigned int max_hz;
 	unsigned int hz;
 
-	/* screen off: DECON's trigger masked, panel asleep; shutting down */
-	bool trigger_masked;
+	/* panel asleep (screen off); shutting down */
 	bool panel_asleep;
 	bool going_down;
+
+	/*
+	 * Protects TRIG_CON, INT_EN_EXTRA and the fields below. Taken inside
+	 * dc->lock and inside DRM's vbl_lock (enable_vblank), never around
+	 * either.
+	 */
+	spinlock_t trig_lock;
+	/* DECON's trigger masked: no frames go out */
+	bool trigger_masked;
+	/* DRM has vblank on; it comes from the TE interrupt, seen since */
+	bool vblank_on;
+	bool te_vblank;
+	bool te_seen;
+	/* the TE interrupt runs with the trigger masked (probe self-test) */
+	bool te_ok;
+	unsigned int te_storm;
+	ktime_t te_storm_start;
+	u64 te_count;
+	/* trigger unmasked after it was masked */
+	u64 arms;
+	/* DECON TIME_OUT or RESOURCE_CONFLICT */
+	u64 decon_errors;
 
 	/* the frame done count, for waiting on the next frame */
 	wait_queue_head_t frame_wq;
@@ -382,9 +498,18 @@ struct gs_decon {
 	u32 flip_mask;
 	struct gs_dqe dqe;
 	struct delayed_work flip_timeout;
+	/* a commit between atomic_begin and atomic_flush; CRTC on */
+	bool committing;
+	bool active;
+	/* last floor raise, update request or frame done */
+	ktime_t last_busy;
 
 	u64 fs_count;
 	u64 fd_count;
+	/* between a frame start and its frame done */
+	bool in_flight;
+	/* DSIM underruns, counted at frame done */
+	u64 underruns;
 	u64 flips;
 	u64 flip_timeouts;
 	/* flips completed at frame done, i.e. after a late latch */
@@ -515,6 +640,133 @@ static void gs_decon_storm_check(struct gs_decon *dc)
 	}
 }
 
+/* Trigger */
+
+/* What the frames parameter asks for, as far as this DECON can do it. */
+static unsigned int gs_decon_frames(struct gs_decon *dc)
+{
+	unsigned int mode = READ_ONCE(frames);
+
+	if (!dc->soc->frames_on_change || !dc->kms ||
+	    READ_ONCE(dc->going_down))
+		return GS_DECON_FRAMES_TE;
+	if (mode >= GS_DECON_FRAMES_CHANGE && !READ_ONCE(dc->te_ok))
+		return GS_DECON_FRAMES_VBLANK;
+
+	return min_t(unsigned int, mode, GS_DECON_FRAMES_CHANGE);
+}
+
+/*
+ * With the trigger masked DECON sends no frames, and so reads no memory;
+ * it stays enabled (GLOBAL_CON untouched), as the bootloader leaves it.
+ * Masking takes effect at the next TE pulse: a frame already started goes
+ * out whole. dc->trig_lock is held.
+ */
+static void gs_decon_set_trigger(struct gs_decon *dc, bool run)
+{
+	u32 val = readl(dc->regs + DECON_TRIG_CON);
+
+	lockdep_assert_held(&dc->trig_lock);
+
+	if (run) {
+		val &= ~TRIG_CON_HW_TRIG_MASK_DECON;
+		if (dc->soc->start_hw_trigger)
+			val |= TRIG_CON_HW_TRIG_EN;
+		if (dc->trigger_masked)
+			dc->arms++;
+	} else {
+		val |= TRIG_CON_HW_TRIG_MASK_DECON;
+	}
+	writel(val, dc->regs + DECON_TRIG_CON);
+	WRITE_ONCE(dc->trigger_masked, !run);
+}
+
+static void gs_decon_run_trigger(struct gs_decon *dc, bool run)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dc->trig_lock, flags);
+	if (dc->trigger_masked == run)
+		gs_decon_set_trigger(dc, run);
+	spin_unlock_irqrestore(&dc->trig_lock, flags);
+}
+
+/* The TE rising edge interrupt, on the "extra" line. dc->trig_lock is held. */
+static void gs_decon_set_te_irq(struct gs_decon *dc, bool on)
+{
+	u32 extra = readl(dc->regs + DECON_INT_EN_EXTRA);
+	u32 en = readl(dc->regs + DECON_INT_EN);
+
+	if (on) {
+		writel(EXTRA_TE_RISE, dc->regs + DECON_INT_PEND_EXTRA);
+		dc->te_seen = false;
+		writel(extra | EXTRA_TE_RISE, dc->regs + DECON_INT_EN_EXTRA);
+		writel(en | INT_EN_EXTRA, dc->regs + DECON_INT_EN);
+		return;
+	}
+
+	extra &= ~EXTRA_TE_RISE;
+	writel(extra, dc->regs + DECON_INT_EN_EXTRA);
+	if (!extra && !(dc->int_en_boot & INT_EN_EXTRA))
+		writel(en & ~INT_EN_EXTRA, dc->regs + DECON_INT_EN);
+}
+
+/*
+ * A shadow update was requested: let the next TE pulse start a frame.
+ * dc->lock is held.
+ */
+static void gs_decon_arm_locked(struct gs_decon *dc)
+{
+	spin_lock(&dc->trig_lock);
+	if (dc->trigger_masked)
+		gs_decon_set_trigger(dc, true);
+	spin_unlock(&dc->trig_lock);
+}
+
+/*
+ * After a frame start or done: with nothing left to send, mask the trigger
+ * so the next TE pulse sends nothing; unless frames on every TE are wanted,
+ * or vblank is on and comes from the frames. dc->lock is held.
+ */
+static void gs_decon_disarm_locked(struct gs_decon *dc)
+{
+	unsigned int mode = gs_decon_frames(dc);
+
+	if (mode == GS_DECON_FRAMES_TE || dc->flip_pending)
+		return;
+
+	spin_lock(&dc->trig_lock);
+	if (!dc->trigger_masked && (!dc->vblank_on || dc->te_vblank))
+		gs_decon_set_trigger(dc, false);
+	spin_unlock(&dc->trig_lock);
+}
+
+/*
+ * Whether this frame start is a vblank DRM has not been told of yet: with
+ * vblank from frame starts, always; from TE, only if the TE interrupt that
+ * started the frame is still pending (take it now, so the flip completed
+ * here gets its time), or came before the interrupt was on. dc->lock is
+ * held.
+ */
+static bool gs_decon_fs_vblank(struct gs_decon *dc)
+{
+	bool vblank = true;
+
+	spin_lock(&dc->trig_lock);
+	if (dc->te_vblank) {
+		if (readl(dc->regs + DECON_INT_PEND_EXTRA) & EXTRA_TE_RISE) {
+			writel(EXTRA_TE_RISE, dc->regs + DECON_INT_PEND_EXTRA);
+			dc->te_count++;
+		} else if (dc->te_seen) {
+			vblank = false;
+		}
+		dc->te_seen = true;
+	}
+	spin_unlock(&dc->trig_lock);
+
+	return vblank;
+}
+
 static void gs_decon_send_event_locked(struct gs_decon *dc)
 {
 	struct drm_device *drm = &dc->drm;
@@ -573,10 +825,12 @@ static irqreturn_t gs_decon_fs_irq(int irq, void *data)
 
 	spin_lock(&dc->lock);
 	dc->fs_count++;
+	dc->in_flight = true;
 	gs_decon_storm_check(dc);
 
 	if (dc->kms) {
-		drm_crtc_handle_vblank(&dc->crtc);
+		if (gs_decon_fs_vblank(dc))
+			drm_crtc_handle_vblank(&dc->crtc);
 
 		/*
 		 * The request bits clear once the new registers are in use,
@@ -587,6 +841,8 @@ static irqreturn_t gs_decon_fs_irq(int irq, void *data)
 		if (dc->flip_pending &&
 		    gs_decon_flip_latched(dc, GS_DECON_LATCH_POLL_US))
 			gs_decon_flip_done_locked(dc, false);
+		/* as Google's driver masks once the flip is done */
+		gs_decon_disarm_locked(dc);
 	}
 	spin_unlock(&dc->lock);
 
@@ -605,12 +861,93 @@ static irqreturn_t gs_decon_fd_irq(int irq, void *data)
 
 	spin_lock(&dc->lock);
 	dc->fd_count++;
+	dc->in_flight = false;
+	dc->last_busy = ktime_get();
 	WRITE_ONCE(dc->fd_seq, dc->fd_seq + 1);
-	/* a latch the frame start interrupt missed: don't wait a frame more */
-	if (dc->kms && dc->flip_pending && gs_decon_flip_latched(dc, 0))
-		gs_decon_flip_done_locked(dc, true);
+	if (dc->dsim && gs_dsim_take_underrun(dc->dsim))
+		dc->underruns++;
+	if (dc->kms) {
+		/* a latch the frame start interrupt missed: don't wait a frame more */
+		if (dc->flip_pending && gs_decon_flip_latched(dc, 0))
+			gs_decon_flip_done_locked(dc, true);
+		gs_decon_disarm_locked(dc);
+	}
 	spin_unlock(&dc->lock);
 	wake_up(&dc->frame_wq);
+
+	return IRQ_HANDLED;
+}
+
+/* Reads of INT_PEND_EXTRA per interrupt, for a TE pulse during the clear. */
+#define GS_DECON_EXTRA_PASSES		3
+
+/*
+ * TE pulses, and DECON's own error reports, on the "extra" line. Under
+ * dc->lock, as the frame start interrupt, which may take a TE pulse too:
+ * a flip completed there then always sees this vblank counted.
+ */
+static irqreturn_t gs_decon_extra_irq(int irq, void *data)
+{
+	struct gs_decon *dc = data;
+	bool vblank = false, storm = false, hit = false;
+	u32 pend, seen = 0;
+	ktime_t now;
+	int i;
+
+	spin_lock(&dc->lock);
+	spin_lock(&dc->trig_lock);
+	for (i = 0; i < GS_DECON_EXTRA_PASSES; i++) {
+		pend = readl(dc->regs + DECON_INT_PEND_EXTRA);
+		if (!pend && (i || !(readl(dc->regs + DECON_INT_PEND) & INT_PEND_EXTRA)))
+			break;
+		/* write-one-to-clear: the sources, then their summary bit */
+		writel(pend, dc->regs + DECON_INT_PEND_EXTRA);
+		writel(INT_PEND_EXTRA, dc->regs + DECON_INT_PEND);
+		seen |= pend;
+		hit = true;
+	}
+	if (!hit) {
+		spin_unlock(&dc->trig_lock);
+		spin_unlock(&dc->lock);
+		return IRQ_NONE;
+	}
+
+	if (seen & EXTRA_TE_RISE) {
+		dc->te_count++;
+		dc->te_seen = true;
+		vblank = dc->te_vblank;
+	}
+	if (seen & (EXTRA_TIME_OUT | EXTRA_RESOURCE_CONFLICT)) {
+		dc->decon_errors++;
+		dev_warn_ratelimited(dc->dev, "DECON INT_PEND_EXTRA 0x%08x\n",
+				     seen);
+	}
+
+	now = ktime_get();
+	if (ktime_ms_delta(now, dc->te_storm_start) >= 1000) {
+		dc->te_storm_start = now;
+		dc->te_storm = 0;
+	}
+	if (++dc->te_storm > GS_DECON_IRQ_STORM) {
+		dev_err(dc->dev, "TE interrupt storm, vblank from frame start from now on\n");
+		disable_irq_nosync(dc->irq_extra);
+		gs_decon_set_te_irq(dc, false);
+		WRITE_ONCE(dc->te_ok, false);
+		WRITE_ONCE(dc->te_vblank, false);
+		/* a vblank user now needs the frames */
+		if (dc->vblank_on && dc->trigger_masked) {
+			gs_decon_set_trigger(dc, true);
+			storm = true;
+		}
+		vblank = false;
+	}
+	spin_unlock(&dc->trig_lock);
+
+	if (vblank && dc->kms)
+		drm_crtc_handle_vblank(&dc->crtc);
+	spin_unlock(&dc->lock);
+	if (storm)
+		mod_delayed_work(system_wq, &dc->floor_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -644,8 +981,9 @@ static void gs_decon_flip_timeout(struct work_struct *work)
 }
 
 /*
- * Points DPP0 at @addr and asks DECON to take it at the next frame start.
- * The caller holds dc->lock.
+ * Asks DECON to take the staged registers (DPP0, and DQE with @color) at
+ * the next frame start, and lets that frame go out. The caller holds
+ * dc->lock.
  */
 static void gs_decon_request_locked(struct gs_decon *dc, bool color)
 {
@@ -659,6 +997,9 @@ static void gs_decon_request_locked(struct gs_decon *dc, bool color)
 	writel(readl(dc->regs + DECON_SHD_REG_UP_REQ) | dc->flip_mask,
 	       dc->regs + DECON_SHD_REG_UP_REQ);
 	dc->flip_pending = true;
+	dc->last_busy = ktime_get();
+	/* every update, DQE and color only ones included, sends a frame */
+	gs_decon_arm_locked(dc);
 }
 
 static void gs_decon_set_scanout_locked(struct gs_decon *dc, dma_addr_t addr,
@@ -684,6 +1025,163 @@ static void gs_decon_set_scanout_locked(struct gs_decon *dc, dma_addr_t addr,
 	gs_decon_request_locked(dc, color);
 }
 
+/* Floors */
+
+/*
+ * Floors for frames at @hz, or none for @hz 0. A floor, not a rate: others
+ * may vote higher. The clock core leaves a clock that already runs at or
+ * above the floor alone, and dropping the floor changes nothing either; the
+ * rate stays until someone sets another, on MIF its devfreq driver. Only
+ * with disp_idle_khz does this driver set DISP's rate itself, which nothing
+ * else uses. dc->floor_lock is held.
+ */
+static void gs_decon_apply_floors(struct gs_decon *dc, unsigned int hz)
+{
+	unsigned int i = hz > GS_DECON_BOOT_HZ;
+	bool on = hz && (i || dc->soc->floors_60hz);
+	unsigned long mif = on ? READ_ONCE(mif_floor_khz[i]) * 1000UL : 0;
+	unsigned long disp = on ? READ_ONCE(disp_floor_khz[i]) * 1000UL : 0;
+	unsigned long idle = 0, rate = 0;
+	int ret;
+
+	lockdep_assert_held(&dc->floor_lock);
+
+	if (dc->disp && dc->soc->frames_on_change)
+		idle = READ_ONCE(disp_idle_khz) * 1000UL;
+	if (idle) {
+		rate = max(disp, idle);
+		disp = 0;
+	}
+
+	dc->floor_hz = hz;
+	if (mif == dc->floor_mif && disp == dc->floor_disp &&
+	    rate == dc->disp_rate)
+		return;
+
+	if (mif != dc->floor_mif) {
+		ret = clk_set_min_rate(dc->mif, mif);
+		if (ret)
+			dev_warn(dc->dev, "MIF floor %lu Hz: %d\n", mif, ret);
+		/*
+		 * Without MIF devfreq nothing else votes on MIF, so it would
+		 * stay at the 120 Hz floor after every 120 Hz stint.
+		 */
+		if (!mif && !dc->soc->mif_devfreq && dc->mif_rest &&
+		    clk_get_rate(dc->mif) > dc->mif_rest) {
+			ret = clk_set_rate(dc->mif, dc->mif_rest);
+			if (ret)
+				dev_warn(dc->dev, "MIF back to %lu Hz: %d\n",
+					 dc->mif_rest, ret);
+		}
+		dc->floor_mif = mif;
+	}
+
+	/* raise DISP's rate before dropping its floor, and the reverse */
+	if (rate && rate != dc->disp_rate) {
+		ret = clk_set_rate(dc->disp, rate);
+		if (ret)
+			dev_warn(dc->dev, "DISP at %lu Hz: %d\n", rate, ret);
+	}
+	if (disp != dc->floor_disp) {
+		ret = clk_set_min_rate(dc->disp, disp);
+		if (ret)
+			dev_warn(dc->dev, "DISP floor %lu Hz: %d\n", disp, ret);
+		dc->floor_disp = disp;
+	}
+	if (!rate && dc->disp_rate) {
+		/* disp_idle_khz turned off: back to the boot rate */
+		ret = clk_set_rate(dc->disp, dc->disp_boot);
+		if (ret)
+			dev_warn(dc->dev, "DISP back at %lu Hz: %d\n",
+				 dc->disp_boot, ret);
+	}
+	dc->disp_rate = rate;
+
+	dev_dbg(dc->dev, "floors for %u Hz: MIF %lu Hz, DISP %lu Hz\n", hz,
+		clk_get_rate(dc->mif), clk_get_rate(dc->disp));
+}
+
+/* Floors for frames on every TE, from probe and on the way out. */
+static void gs_decon_floors_up(struct gs_decon *dc)
+{
+	mutex_lock(&dc->floor_lock);
+	gs_decon_apply_floors(dc, dc->hz);
+	mutex_unlock(&dc->floor_lock);
+}
+
+/* The floor work drops the floors once no frame went out for a while. */
+static void gs_decon_queue_floor_work(struct gs_decon *dc)
+{
+	if (dc->soc->frames_on_change)
+		queue_delayed_work(system_wq, &dc->floor_work,
+				   msecs_to_jiffies(READ_ONCE(floor_hold_ms)));
+}
+
+/*
+ * Frames at @hz are about to go out: the floors up first, process
+ * context. They go down again from the floor work.
+ */
+static void gs_decon_floors_busy(struct gs_decon *dc, unsigned int hz)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dc->lock, flags);
+	dc->last_busy = ktime_get();
+	spin_unlock_irqrestore(&dc->lock, flags);
+
+	mutex_lock(&dc->floor_lock);
+	gs_decon_apply_floors(dc, hz);
+	mutex_unlock(&dc->floor_lock);
+
+	gs_decon_queue_floor_work(dc);
+}
+
+/* The floor work looks again at most this often. */
+#define GS_DECON_FLOOR_POLL_MIN_MS	10
+
+/*
+ * Drops the floors when no frame goes out or is about to, and none went
+ * out for floor_hold_ms (with frame_floors), or the CRTC is off. Until
+ * then it raises them if something sent frames without them (the vblank
+ * fallback) and looks again later, unless frames run on every TE with the
+ * CRTC on (or floors are wanted for as long as it is on): the CRTC disable
+ * brings it back then.
+ */
+static void gs_decon_floor_work(struct work_struct *work)
+{
+	struct gs_decon *dc = container_of(to_delayed_work(work),
+					   struct gs_decon, floor_work);
+	unsigned int hold = READ_ONCE(floor_hold_ms);
+	bool per_frame = READ_ONCE(frame_floors);
+	bool masked, active, idle;
+	unsigned long flags;
+	s64 since;
+
+	mutex_lock(&dc->floor_lock);
+	spin_lock_irqsave(&dc->lock, flags);
+	since = ktime_ms_delta(ktime_get(), dc->last_busy);
+	masked = READ_ONCE(dc->trigger_masked);
+	active = READ_ONCE(dc->active);
+	idle = masked && !dc->in_flight && !dc->flip_pending &&
+	       !dc->committing && (per_frame ? since >= hold : !active);
+	spin_unlock_irqrestore(&dc->lock, flags);
+
+	if (idle)
+		gs_decon_apply_floors(dc, 0);
+	else if (!dc->floor_hz)
+		gs_decon_apply_floors(dc, READ_ONCE(dc->hz));
+	mutex_unlock(&dc->floor_lock);
+
+	if (idle || (!masked && gs_decon_frames(dc) == GS_DECON_FRAMES_TE) ||
+	    (!per_frame && active))
+		return;
+
+	if (since >= 0 && since < hold)
+		hold -= since;
+	queue_delayed_work(system_wq, &dc->floor_work,
+			   msecs_to_jiffies(max(hold, GS_DECON_FLOOR_POLL_MIN_MS)));
+}
+
 /*
  * Scans out the boot framebuffer, cleared to black, so that no buffer
  * DRM is about to free is still being read. Waits until DECON has taken
@@ -705,10 +1203,15 @@ static void gs_decon_park(struct gs_decon *dc)
 		memunmap(fb);
 	}
 
+	/* floors and request under floor_lock: the floor work can't step in */
+	mutex_lock(&dc->floor_lock);
+	gs_decon_apply_floors(dc, dc->hz);
 	spin_lock_irqsave(&dc->lock, flags);
 	gs_decon_set_scanout_locked(dc, dc->boot_fb.start, dc->pitch, false,
 				    gs_dqe_update(&dc->dqe, NULL, false));
 	spin_unlock_irqrestore(&dc->lock, flags);
+	mutex_unlock(&dc->floor_lock);
+	gs_decon_queue_floor_work(dc);
 
 	if (readl_poll_timeout(dc->regs + DECON_SHD_REG_UP_REQ, val,
 			       !(val & dc->flip_mask), 1000, 40000))
@@ -717,47 +1220,39 @@ static void gs_decon_park(struct gs_decon *dc)
 
 /* Refresh rate */
 
-static void gs_decon_wait_frame_done(struct gs_decon *dc)
+static void gs_decon_wait_frame_done_from(struct gs_decon *dc, unsigned int seq)
 {
-	unsigned int seq = READ_ONCE(dc->fd_seq);
-
 	if (!wait_event_timeout(dc->frame_wq, READ_ONCE(dc->fd_seq) != seq,
 				msecs_to_jiffies(GS_DECON_FRAME_DONE_TIMEOUT_MS)))
 		dev_warn_ratelimited(dc->dev, "no frame done in %u ms\n",
 				     GS_DECON_FRAME_DONE_TIMEOUT_MS);
 }
 
-/*
- * A floor, not a rate: others may vote higher. The clock core leaves a
- * clock that already runs at or above the floor alone, and dropping the
- * floor changes nothing either; the rate stays until someone sets another.
- */
-static void gs_decon_set_floors(struct gs_decon *dc, unsigned int hz)
+static void gs_decon_wait_frame_done(struct gs_decon *dc)
 {
-	bool high = hz > GS_DECON_BOOT_HZ;
-	int ret;
+	gs_decon_wait_frame_done_from(dc, READ_ONCE(dc->fd_seq));
+}
 
-	ret = clk_set_min_rate(dc->mif, high ? GS_DECON_MIF_FLOOR_HZ : 0);
-	if (ret)
-		dev_warn(dc->dev, "MIF floor for %u Hz: %d\n", hz, ret);
-	ret = clk_set_min_rate(dc->disp, high ? GS_DECON_DISP_FLOOR_HZ : 0);
-	if (ret)
-		dev_warn(dc->dev, "DISP floor for %u Hz: %d\n", hz, ret);
+/*
+ * Waits until no frame is going out: for the frame done of one that is,
+ * or of the next one while the trigger runs. With the trigger masked and
+ * nothing in flight nothing goes out, and there is no frame to wait for.
+ */
+static void gs_decon_wait_idle(struct gs_decon *dc)
+{
+	unsigned long flags;
+	unsigned int seq;
+	bool quiet;
 
-	/*
-	 * Nothing else votes on MIF yet, so without this it would stay at the
-	 * 120 Hz floor after every 120 Hz stint, screen off included.
-	 */
-	if (!high && dc->mif_rest && clk_get_rate(dc->mif) > dc->mif_rest) {
-		ret = clk_set_rate(dc->mif, dc->mif_rest);
-		if (ret)
-			dev_warn(dc->dev, "MIF back to %lu Hz: %d\n",
-				 dc->mif_rest, ret);
-	}
+	/* the frame done count with the state, so its frame done can't slip by */
+	spin_lock_irqsave(&dc->lock, flags);
+	quiet = READ_ONCE(dc->trigger_masked) && !dc->in_flight &&
+		!dc->flip_pending;
+	seq = dc->fd_seq;
+	spin_unlock_irqrestore(&dc->lock, flags);
 
-	if (high)
-		dev_dbg(dc->dev, "MIF %lu Hz, DISP %lu Hz\n",
-			clk_get_rate(dc->mif), clk_get_rate(dc->disp));
+	if (!quiet)
+		gs_decon_wait_frame_done_from(dc, seq);
 }
 
 /*
@@ -774,42 +1269,20 @@ static void gs_decon_set_rate(struct gs_decon *dc, unsigned int hz)
 	if (!dc->dsim || hz == old)
 		return;
 
-	if (hz > old)
-		gs_decon_set_floors(dc, hz);
+	gs_decon_floors_busy(dc, max(hz, old));
 
-	gs_decon_wait_frame_done(dc);
+	gs_decon_wait_idle(dc);
 	ret = gs_dsim_set_refresh_rate(dc->dsim, hz);
 	if (ret) {
 		dev_err(dc->dev, "staying at %u Hz: %d\n", old, ret);
-		if (hz > old)
-			gs_decon_set_floors(dc, old);
+		gs_decon_floors_busy(dc, old);
 		return;
 	}
-	dc->hz = hz;
+	WRITE_ONCE(dc->hz, hz);
 
-	if (hz < old)
-		gs_decon_set_floors(dc, hz);
+	gs_decon_floors_busy(dc, hz);
 
 	dev_info(dc->dev, "%u Hz\n", hz);
-}
-
-/*
- * With the trigger masked DECON sends no frames, and so reads no memory;
- * it stays enabled (GLOBAL_CON untouched), as the bootloader leaves it.
- */
-static void gs_decon_set_trigger(struct gs_decon *dc, bool run)
-{
-	u32 val = readl(dc->regs + DECON_TRIG_CON);
-
-	if (run) {
-		val &= ~TRIG_CON_HW_TRIG_MASK_DECON;
-		if (dc->soc->start_hw_trigger)
-			val |= TRIG_CON_HW_TRIG_EN;
-	} else {
-		val |= TRIG_CON_HW_TRIG_MASK_DECON;
-	}
-	writel(val, dc->regs + DECON_TRIG_CON);
-	dc->trigger_masked = !run;
 }
 
 /* Tensor G4 leaves refresh masked; start it only after the IRQs are ready. */
@@ -824,7 +1297,9 @@ static void gs_decon_start_boot_trigger(struct gs_decon *dc)
 	if ((dc->trig_con_boot & mask) == TRIG_CON_HW_TRIG_EN)
 		return;
 
+	spin_lock_irq(&dc->trig_lock);
 	gs_decon_set_trigger(dc, true);
+	spin_unlock_irq(&dc->trig_lock);
 	dc->trigger_started = true;
 }
 
@@ -837,10 +1312,12 @@ static void gs_decon_restore_boot_trigger(struct gs_decon *dc)
 	if (!dc->trigger_started)
 		return;
 
+	spin_lock_irq(&dc->trig_lock);
 	val = readl(dc->regs + DECON_TRIG_CON);
 	val = (val & ~mask) | (dc->trig_con_boot & mask);
 	writel(val, dc->regs + DECON_TRIG_CON);
-	dc->trigger_masked = !!(val & TRIG_CON_HW_TRIG_MASK_DECON);
+	WRITE_ONCE(dc->trigger_masked, !!(val & TRIG_CON_HW_TRIG_MASK_DECON));
+	spin_unlock_irq(&dc->trig_lock);
 	dc->trigger_started = false;
 }
 
@@ -858,8 +1335,8 @@ static void gs_decon_screen_off(struct gs_decon *dc)
 		return;
 
 	/* the black frame has gone out */
-	gs_decon_wait_frame_done(dc);
-	gs_decon_set_trigger(dc, false);
+	gs_decon_wait_idle(dc);
+	gs_decon_run_trigger(dc, false);
 
 	if (mode < 2 || !dc->dsim || dc->hz != GS_DECON_BOOT_HZ)
 		return;
@@ -875,11 +1352,14 @@ static void gs_decon_screen_off(struct gs_decon *dc)
 
 /*
  * Cold init of a sleeping panel, one black frame, display on; or just let
- * frames run again.
+ * frames run again: on every TE (@every_te, or with frames=0), or from the
+ * next update on.
  */
-static void gs_decon_screen_on(struct gs_decon *dc)
+static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 {
 	bool wake = dc->panel_asleep;
+	unsigned long flags;
+	unsigned int seq;
 	int ret;
 
 	if (wake) {
@@ -891,10 +1371,24 @@ static void gs_decon_screen_on(struct gs_decon *dc)
 		}
 	}
 
-	if (dc->trigger_masked) {
-		gs_decon_set_trigger(dc, true);
-		if (wake)
-			gs_decon_wait_frame_done(dc);
+	if (every_te || gs_decon_frames(dc) == GS_DECON_FRAMES_TE) {
+		if (READ_ONCE(dc->trigger_masked)) {
+			gs_decon_floors_busy(dc, dc->hz);
+			gs_decon_run_trigger(dc, true);
+			if (wake)
+				gs_decon_wait_frame_done(dc);
+		}
+	} else if (wake) {
+		/* the black frame the panel shows at display on */
+		mutex_lock(&dc->floor_lock);
+		gs_decon_apply_floors(dc, dc->hz);
+		spin_lock_irqsave(&dc->lock, flags);
+		gs_decon_request_locked(dc, false);
+		seq = dc->fd_seq;
+		spin_unlock_irqrestore(&dc->lock, flags);
+		mutex_unlock(&dc->floor_lock);
+		gs_decon_queue_floor_work(dc);
+		gs_decon_wait_frame_done_from(dc, seq);
 	}
 
 	if (wake) {
@@ -1059,9 +1553,17 @@ static void gs_decon_crtc_atomic_begin(struct drm_crtc *crtc,
 {
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	unsigned int hz = drm_mode_vrefresh(&new->mode);
+	unsigned long flags;
+
+	/* the floors stay up until atomic_flush has requested the update */
+	spin_lock_irqsave(&dc->lock, flags);
+	dc->committing = true;
+	spin_unlock_irqrestore(&dc->lock, flags);
+	gs_decon_floors_busy(dc, max(hz, dc->hz));
 
 	/* only called for an active CRTC (DRM_PLANE_COMMIT_ACTIVE_ONLY) */
-	gs_decon_set_rate(dc, drm_mode_vrefresh(&new->mode));
+	gs_decon_set_rate(dc, hz);
 	gs_dqe_prepare(&dc->dqe, drm_atomic_get_old_crtc_state(state, crtc), new);
 }
 
@@ -1077,6 +1579,8 @@ static void gs_decon_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_lock_irqsave(&dc->lock, flags);
 	if (!plane && gs_dqe_update(&dc->dqe, crtc->state, dc->dqe.ten_bit))
 		gs_decon_request_locked(dc, true);
+	dc->committing = false;
+	dc->last_busy = ktime_get();
 
 	if (!event)
 		goto out;
@@ -1101,8 +1605,29 @@ out:
 static void gs_decon_crtc_atomic_enable(struct drm_crtc *crtc,
 					struct drm_atomic_commit *state)
 {
-	gs_decon_screen_on(drm_to_decon(crtc->dev));
-	drm_crtc_vblank_on(crtc);
+	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	int off_ms = READ_ONCE(vblank_off_ms);
+
+	gs_decon_screen_on(dc, false);
+	WRITE_ONCE(dc->active, true);
+	/* vblank on may start frames (frames=1), before atomic_begin */
+	if (dc->soc->frames_on_change)
+		gs_decon_floors_busy(dc, dc->hz);
+
+	/*
+	 * With frames on change a vblank user costs TE interrupts only, but
+	 * DRM's default keeps them for 5 s after each flip. No immediate
+	 * disable: without a hardware counter that would lose vblanks.
+	 */
+	if (dc->soc->frames_on_change && off_ms > 0) {
+		const struct drm_vblank_crtc_config config = {
+			.offdelay_ms = off_ms,
+		};
+
+		drm_crtc_vblank_on_config(crtc, &config);
+	} else {
+		drm_crtc_vblank_on(crtc);
+	}
 }
 
 static void gs_decon_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1120,7 +1645,10 @@ static void gs_decon_crtc_atomic_disable(struct drm_crtc *crtc,
 	gs_decon_park(dc);
 	gs_decon_set_rate(dc, GS_DECON_BOOT_HZ);
 	drm_crtc_vblank_off(crtc);
+	WRITE_ONCE(dc->active, false);
 	gs_decon_screen_off(dc);
+	if (dc->soc->frames_on_change)
+		mod_delayed_work(system_wq, &dc->floor_work, 0);
 
 	/* no atomic_flush for an inactive CRTC: complete the commit here */
 	spin_lock_irq(&crtc->dev->event_lock);
@@ -1131,14 +1659,45 @@ static void gs_decon_crtc_atomic_disable(struct drm_crtc *crtc,
 	spin_unlock_irq(&crtc->dev->event_lock);
 }
 
+/*
+ * Called under DRM's vbl_lock. The frame start interrupt stays on while
+ * the driver is bound; with frames on change vblank needs the TE interrupt,
+ * or, as a fallback, frames on every TE until vblank goes off again.
+ */
 static int gs_decon_enable_vblank(struct drm_crtc *crtc)
 {
-	/* the frame start interrupt stays on while the driver is bound */
+	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	unsigned int mode = gs_decon_frames(dc);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dc->trig_lock, flags);
+	dc->vblank_on = true;
+	if (mode == GS_DECON_FRAMES_CHANGE) {
+		gs_decon_set_te_irq(dc, true);
+		WRITE_ONCE(dc->te_vblank, true);
+	} else if (dc->soc->frames_on_change && dc->trigger_masked) {
+		gs_decon_set_trigger(dc, true);
+		/* the floors as soon as possible; this can't sleep */
+		mod_delayed_work(system_wq, &dc->floor_work, 0);
+	}
+	spin_unlock_irqrestore(&dc->trig_lock, flags);
+
 	return 0;
 }
 
+/* The next frame start masks the trigger, if nothing else wants frames. */
 static void gs_decon_disable_vblank(struct drm_crtc *crtc)
 {
+	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dc->trig_lock, flags);
+	dc->vblank_on = false;
+	if (dc->te_vblank) {
+		gs_decon_set_te_irq(dc, false);
+		WRITE_ONCE(dc->te_vblank, false);
+	}
+	spin_unlock_irqrestore(&dc->trig_lock, flags);
 }
 
 static const struct drm_crtc_helper_funcs gs_decon_crtc_helper_funcs = {
@@ -1289,6 +1848,18 @@ static const struct drm_mode_config_funcs gs_decon_mode_config_funcs = {
 };
 
 /*
+ * With frames on change, a write into a scanout buffer shows only with a
+ * commit. Dirty framebuffers give the fbdev console a shadow buffer whose
+ * damage the fbdev helper turns into commits (DIRTYFB, at most 20 a
+ * second); clients that commit their flips are not affected.
+ */
+static const struct drm_mode_config_funcs gs_decon_dirty_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create_with_dirty,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+/*
  * Planes only on an active CRTC, so a CRTC turned off keeps scanning the
  * black frame; and the commit is done when its flip is, which the frame
  * start interrupt (or the flip timeout) signals.
@@ -1342,7 +1913,9 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 	drm->mode_config.min_height = dc->height;
 	drm->mode_config.max_height = dc->height;
 	drm->mode_config.preferred_depth = 24;
-	drm->mode_config.funcs = &gs_decon_mode_config_funcs;
+	drm->mode_config.funcs = dc->soc->frames_on_change ?
+				 &gs_decon_dirty_mode_config_funcs :
+				 &gs_decon_mode_config_funcs;
 	drm->mode_config.helper_private = &gs_decon_mode_config_helpers;
 
 	ret = drm_universal_plane_init(drm, &dc->plane, 1, &gs_decon_plane_funcs,
@@ -1403,11 +1976,14 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
 	struct gs_decon *dc = dev_get_drvdata(dev);
-	u64 fs, fd, flips, timeouts, late, lat_sum, lat_n;
+	u64 fs, fd, flips, timeouts, late, lat_sum, lat_n, underruns;
+	u64 te, arms, errors;
+	bool vblank_on, te_vblank;
 	u32 lat_max;
 	unsigned long flags;
 	s64 ms;
-	u32 frames;
+	u32 count;
+	int len;
 
 	spin_lock_irqsave(&dc->lock, flags);
 	fs = dc->fs_count;
@@ -1418,21 +1994,37 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	lat_sum = dc->flip_latency_us_sum;
 	lat_n = dc->flip_latency_n;
 	lat_max = dc->flip_latency_us_max;
+	underruns = dc->underruns;
+	spin_lock(&dc->trig_lock);
+	te = dc->te_count;
+	arms = dc->arms;
+	errors = dc->decon_errors;
+	vblank_on = dc->vblank_on;
+	te_vblank = dc->te_vblank;
+	spin_unlock(&dc->trig_lock);
 	ms = ktime_ms_delta(ktime_get(), dc->start);
 	spin_unlock_irqrestore(&dc->lock, flags);
-	frames = readl(dc->regs + DECON_FRAME_COUNT) - dc->frame_count_start;
+	count = readl(dc->regs + DECON_FRAME_COUNT) - dc->frame_count_start;
 
-	return sysfs_emit(buf,
-			  "elapsed_ms %lld\nframe_start %llu\nframe_done %llu\n"
-			  "frame_start_mhz %llu\nframe_count %u\nhw_te_cnt 0x%08x\n"
-			  "flips %llu\nflip_timeouts %llu\nrefresh_hz %u\n"
-			  "trigger_masked %d\npanel_asleep %d\n"
-			  "flips_late %llu\nflip_latency_us_avg %llu\nflip_latency_us_max %u\n",
-			  ms, fs, fd, ms > 0 ? div64_u64(fs * 1000000, ms) : 0,
-			  frames, readl(dc->regs + DECON_HW_TE_CNT), flips,
-			  timeouts, READ_ONCE(dc->hz), READ_ONCE(dc->trigger_masked),
-			  READ_ONCE(dc->panel_asleep), late,
-			  lat_n ? div64_u64(lat_sum, lat_n) : 0, lat_max);
+	len = sysfs_emit(buf,
+			 "elapsed_ms %lld\nframe_start %llu\nframe_done %llu\n"
+			 "frame_start_mhz %llu\nframe_count %u\nhw_te_cnt 0x%08x\n"
+			 "flips %llu\nflip_timeouts %llu\nrefresh_hz %u\n"
+			 "trigger_masked %d\npanel_asleep %d\n"
+			 "flips_late %llu\nflip_latency_us_avg %llu\nflip_latency_us_max %u\n",
+			 ms, fs, fd, ms > 0 ? div64_u64(fs * 1000000, ms) : 0,
+			 count, readl(dc->regs + DECON_HW_TE_CNT), flips,
+			 timeouts, READ_ONCE(dc->hz), READ_ONCE(dc->trigger_masked),
+			 READ_ONCE(dc->panel_asleep), late,
+			 lat_n ? div64_u64(lat_sum, lat_n) : 0, lat_max);
+
+	return len + sysfs_emit_at(buf, len,
+				   "frames %u\nte_ok %d\nvblank_on %d\nte_vblank %d\n"
+				   "te_irqs %llu\narms %llu\nunderruns %llu\n"
+				   "decon_errors %llu\nfloors_hz %u\n",
+				   gs_decon_frames(dc), READ_ONCE(dc->te_ok),
+				   vblank_on, te_vblank, te, arms,
+				   underruns, errors, READ_ONCE(dc->floor_hz));
 }
 static DEVICE_ATTR_RO(stats);
 
@@ -1466,6 +2058,17 @@ static int gs_decon_irqs_on(struct gs_decon *dc)
 		return ret;
 
 	dc->int_en_boot = readl(dc->regs + DECON_INT_EN);
+	dc->int_en_extra_boot = readl(dc->regs + DECON_INT_EN_EXTRA);
+	if (dc->soc->frames_on_change && stage >= GS_DECON_STAGE_KMS) {
+		dc->irq_extra = platform_get_irq_byname_optional(pdev, "extra");
+		if (dc->irq_extra > 0) {
+			ret = devm_request_irq(dc->dev, dc->irq_extra,
+					       gs_decon_extra_irq, 0,
+					       "gs-decon-te", dc);
+			if (ret)
+				return ret;
+		}
+	}
 	dc->start = ktime_get();
 	dc->storm_start = dc->start;
 	dc->frame_count_start = readl(dc->regs + DECON_FRAME_COUNT);
@@ -1488,10 +2091,51 @@ static void gs_decon_irqs_off(struct gs_decon *dc)
 	if (!dc->irqs_on)
 		return;
 
+	spin_lock_irq(&dc->trig_lock);
+	WRITE_ONCE(dc->te_vblank, false);
+	writel(dc->int_en_extra_boot, dc->regs + DECON_INT_EN_EXTRA);
+	spin_unlock_irq(&dc->trig_lock);
 	writel(dc->int_en_boot, dc->regs + DECON_INT_EN);
 	writel(INT_PEND_FRAME_START | INT_PEND_FRAME_DONE,
 	       dc->regs + DECON_INT_PEND);
 	dc->irqs_on = false;
+}
+
+/*
+ * Frames on change need vblanks without frames: check that DECON's TE
+ * interrupt comes with the trigger masked too, at probe, before anything
+ * else uses the display. The panel keeps showing its last frame meanwhile.
+ * Without it, vblank falls back to frame start (frames=1).
+ */
+static void gs_decon_te_test(struct gs_decon *dc)
+{
+	u64 running, masked;
+	bool was_masked;
+
+	if (!dc->soc->frames_on_change || dc->irq_extra <= 0)
+		return;
+
+	spin_lock_irq(&dc->trig_lock);
+	was_masked = dc->trigger_masked;
+	gs_decon_set_te_irq(dc, true);
+	spin_unlock_irq(&dc->trig_lock);
+	msleep(GS_DECON_TE_TEST_MS);
+	running = READ_ONCE(dc->te_count);
+
+	gs_decon_run_trigger(dc, false);
+	msleep(GS_DECON_TE_TEST_MS);
+	masked = READ_ONCE(dc->te_count) - running;
+
+	spin_lock_irq(&dc->trig_lock);
+	gs_decon_set_te_irq(dc, false);
+	if (!was_masked)
+		gs_decon_set_trigger(dc, true);
+	spin_unlock_irq(&dc->trig_lock);
+
+	WRITE_ONCE(dc->te_ok, masked >= 2);
+	dev_info(dc->dev, "TE interrupts in %u ms: %llu, %llu with the trigger masked%s\n",
+		 GS_DECON_TE_TEST_MS, running, masked,
+		 dc->te_ok ? "" : ": vblank from frame start");
 }
 
 static void gs_decon_put_dsim(void *data)
@@ -1543,10 +2187,6 @@ static int gs_decon_get_dsim(struct gs_decon *dc)
 		dev_info(dc->dev, "120 Hz needs the mif clock, gs_dsim_cmd.allow_tx and the panel\n");
 	if (dc->hz > dc->max_hz)
 		dc->max_hz = dc->hz;
-	/* a kexec from a kernel that left 120 Hz */
-	if (dc->hz > GS_DECON_BOOT_HZ)
-		gs_decon_set_floors(dc, dc->hz);
-
 	return 0;
 }
 
@@ -1568,8 +2208,13 @@ static int gs_decon_probe(struct platform_device *pdev)
 	dc->hz = GS_DECON_BOOT_HZ;
 	dc->max_hz = GS_DECON_BOOT_HZ;
 	spin_lock_init(&dc->lock);
+	spin_lock_init(&dc->trig_lock);
 	init_waitqueue_head(&dc->frame_wq);
 	INIT_DELAYED_WORK(&dc->flip_timeout, gs_decon_flip_timeout);
+	INIT_DELAYED_WORK(&dc->floor_work, gs_decon_floor_work);
+	ret = devm_mutex_init(dev, &dc->floor_lock);
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, dc);
 
 	ret = of_reserved_mem_region_to_resource_byname(dev->of_node,
@@ -1630,6 +2275,7 @@ static int gs_decon_probe(struct platform_device *pdev)
 	    (!(val & TRIG_CON_HW_TRIG_EN) || (val & TRIG_CON_HW_TRIG_MASK_DECON)))
 		dev_warn(dev, "TE trigger is off (TRIG_CON 0x%08x): no frames will be sent\n",
 			 val);
+	dc->trigger_masked = !!(val & TRIG_CON_HW_TRIG_MASK_DECON);
 
 	dc->mif = devm_clk_get_optional(dev, "mif");
 	if (IS_ERR(dc->mif))
@@ -1641,8 +2287,10 @@ static int gs_decon_probe(struct platform_device *pdev)
 		dc->mif_rest = clk_get_rate(dc->mif);
 		dev_info(dev, "MIF at %lu Hz\n", dc->mif_rest);
 	}
-	if (dc->disp)
-		dev_info(dev, "DISP at %lu Hz\n", clk_get_rate(dc->disp));
+	if (dc->disp) {
+		dc->disp_boot = clk_get_rate(dc->disp);
+		dev_info(dev, "DISP at %lu Hz\n", dc->disp_boot);
+	}
 
 	if (stage >= GS_DECON_STAGE_KMS) {
 		u32 format = FIELD_GET(IDMA_IMG_FORMAT,
@@ -1657,6 +2305,8 @@ static int gs_decon_probe(struct platform_device *pdev)
 		ret = gs_decon_get_dsim(dc);
 		if (ret)
 			return ret;
+		/* frames run at probe; a kexec may have left 120 Hz */
+		gs_decon_floors_up(dc);
 
 		ret = of_reserved_mem_device_init_by_name(dev, dev->of_node, "pool");
 		if (ret)
@@ -1683,6 +2333,8 @@ static int gs_decon_probe(struct platform_device *pdev)
 	if (stage < GS_DECON_STAGE_KMS)
 		return 0;
 
+	gs_decon_te_test(dc);
+
 	/* simpledrm scans the same buffer: take the display from it */
 	ret = aperture_remove_conflicting_devices(dc->boot_fb.start,
 						  resource_size(&dc->boot_fb),
@@ -1705,6 +2357,10 @@ static int gs_decon_probe(struct platform_device *pdev)
 	ret = drm_dev_register(&dc->drm, 0);
 	if (ret)
 		goto err_kms;
+	/* the first frame start masks the trigger: drop the floors after */
+	if (dc->soc->frames_on_change)
+		queue_delayed_work(system_wq, &dc->floor_work,
+				   msecs_to_jiffies(READ_ONCE(floor_hold_ms)));
 
 	/*
 	 * Without an fbdev console nothing draws until a client (Plymouth,
@@ -1729,6 +2385,8 @@ static int gs_decon_probe(struct platform_device *pdev)
 
 err_kms:
 	dc->kms = false;
+	/* a frame start may have masked the trigger: leave it running, as at boot */
+	gs_decon_run_trigger(dc, true);
 err_irqs:
 	gs_decon_irqs_off(dc);
 	gs_decon_restore_boot_trigger(dc);
@@ -1749,7 +2407,9 @@ static void gs_decon_remove(struct platform_device *pdev)
 		gs_decon_park(dc);
 		cancel_delayed_work_sync(&dc->flip_timeout);
 		/* leave the panel lit and the frames running, as at boot */
-		gs_decon_screen_on(dc);
+		gs_decon_screen_on(dc, true);
+		disable_delayed_work_sync(&dc->floor_work);
+		gs_decon_floors_up(dc);
 	}
 	gs_decon_irqs_off(dc);
 	if (!dc->kms)
@@ -1764,7 +2424,9 @@ static void gs_decon_shutdown(struct platform_device *pdev)
 		dc->going_down = true;
 		drm_atomic_helper_shutdown(&dc->drm);
 		/* a kexec'd kernel expects the boot state: panel lit, frames running */
-		gs_decon_screen_on(dc);
+		gs_decon_screen_on(dc, true);
+		disable_delayed_work_sync(&dc->floor_work);
+		gs_decon_floors_up(dc);
 	} else if (dc->trigger_started) {
 		gs_decon_irqs_off(dc);
 		gs_decon_restore_boot_trigger(dc);

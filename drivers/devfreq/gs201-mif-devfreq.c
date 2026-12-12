@@ -16,8 +16,9 @@
  * time.
  *
  * Other consumers of the MIF clock keep their floors: the display
- * controller asks for a minimum with clk_set_min_rate() at high refresh
- * rates, and the clock core never sets a rate below it.
+ * controller asks for a minimum with clk_set_min_rate() while it sends
+ * frames, and the clock core never sets a rate below it. The rate reported
+ * (cur_freq, trans_stat) is the one the floors leave.
  */
 
 #include <linux/array_size.h>
@@ -235,6 +236,9 @@ static int gs201_mif_target(struct device *dev, unsigned long *freq,
 {
 	struct gs201_mif *mif = dev_get_drvdata(dev);
 	struct dev_pm_opp *opp;
+	unsigned long rate;
+	long floored;
+	int ret;
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -258,7 +262,22 @@ static int gs201_mif_target(struct device *dev, unsigned long *freq,
 	 * While the floor holds, or the rate is already right, the clock
 	 * core returns without asking the firmware.
 	 */
-	return clk_set_rate(mif->mif_clk, *freq);
+	ret = clk_set_rate(mif->mif_clk, *freq);
+	if (ret)
+		return ret;
+
+	/* What the floors make of it, without asking the firmware. */
+	floored = clk_round_rate(mif->mif_clk, *freq);
+	if (floored <= 0 || floored <= *freq)
+		return 0;
+	rate = floored;
+	opp = devfreq_recommended_opp(dev, &rate, 0);
+	if (!IS_ERR(opp)) {
+		dev_pm_opp_put(opp);
+		*freq = rate;
+	}
+
+	return 0;
 }
 
 static struct devfreq_dev_profile gs201_mif_profile = {

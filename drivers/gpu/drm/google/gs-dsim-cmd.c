@@ -51,6 +51,7 @@
 #define DSIM_UNDERRUN_CTRL		0x0034
 #define DSIM_CONFIG			0x004c
 #define DSIM_INTSRC			0x0050
+#define DSIM_INTSRC_UNDER_RUN		BIT(19)
 #define DSIM_INTSRC_RX_DATA_DONE	BIT(18)
 #define DSIM_INTMSK			0x0054
 #define DSIM_PKTHDR			0x0058
@@ -666,6 +667,29 @@ int gs_dsim_panel_wake(struct gs_dsim *dsim, bool enable)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(gs_dsim_panel_wake);
+
+/**
+ * gs_dsim_take_underrun - whether the link underran, and clear the flag
+ * @dsim: the DSIM
+ *
+ * DSIM latches an underrun in INTSRC (UNDER_RUN, bit 19) whether or not its
+ * interrupt is unmasked: a frame's pixels did not arrive in time for the
+ * link, which shows as horizontal lines on the panel. For the DECON driver
+ * to count them, typically at frame done. Any context.
+ *
+ * Return: true if an underrun happened since the last call.
+ */
+bool gs_dsim_take_underrun(struct gs_dsim *dsim)
+{
+	if (!(readl(dsim->regs + DSIM_INTSRC) & DSIM_INTSRC_UNDER_RUN))
+		return false;
+
+	/* write-one-to-clear, only this bit */
+	writel(DSIM_INTSRC_UNDER_RUN, dsim->regs + DSIM_INTSRC);
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(gs_dsim_take_underrun);
 
 static const struct mipi_dsi_host_ops gs_dsim_host_ops = {
 	.attach = gs_dsim_attach,
