@@ -16,9 +16,17 @@
  * 12.5%, which this keeps out of the energy.
  *
  * The meter can get stuck with its sample count saturated, and then only
- * its software reset in the MT_TRIM block brings it back. So the driver
- * resets it before configuring it, and again whenever a latch shows a
- * saturated count or more samples than the elapsed time allows.
+ * its software reset in the MT_TRIM block brings it back. The driver resets
+ * it when a latch shows a saturated count, more samples than the elapsed
+ * time allows, or the same values as the previous latch, at most once per
+ * ten minutes. It does not reset it otherwise: on S2MPG13 the same reset
+ * restarts the NTC thermistor engine (s2mpg13-adc), which also carries the
+ * PMIC's own over-temperature shutdown.
+ *
+ * The other way round, s2mpg13-adc resets the meter when it (re)starts the
+ * NTC engine. So every latch reads the meter's configuration back and
+ * writes it again if it was lost (that window is dropped), and a window
+ * with fewer samples than its time allows only counts the samples taken.
  *
  * The register layout and the per-rail resolutions come from Google's GPL
  * sources (s2mpg1x-meter.h, s2mpg12/13-powermeter.c and odpm.c).
@@ -27,6 +35,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/cleanup.h>
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/devm-helpers.h>
 #include <linux/err.h>
@@ -43,6 +52,8 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -64,6 +75,16 @@
 #define S2MPG12_METER_ACC_DATA(ch)	(0x63 + 6 * (ch))
 #define S2MPG12_METER_ACC_COUNT		0xab
 
+/* What every latch reads back: CTRL1 to MUXSEL11 */
+#define S2MPG12_METER_CFG_LEN		(S2MPG12_METER_MUXSEL(11) - \
+					 S2MPG12_METER_CTRL1 + 1)
+
+/* S2MPG13 only: the NTC engine in the same block, see s2mpg13-adc */
+#define S2MPG13_METER_CTRL3		0x0a	/* NTC channel enables */
+#define   S2MPG13_NTC_SAMP_RATE		GENMASK(7, 5)	/* in CTRL1 */
+#define S2MPG13_METER_NTC_THR		0x3d	/* OT_WARN0 to UT_WARN7 */
+#define S2MPG13_METER_NTC_THR_LEN	24
+
 /* MT_TRIM block (type 0xe): the register differs, the reset bit does not */
 #define S2MPG12_MT_TRIM_METER_RST	BIT(7)
 #define S2MPG12_METER_RST_DELAY_US	2
@@ -71,6 +92,10 @@
 #define S2MPG12_METER_CHANNELS		12
 #define S2MPG12_ACC_BITS		41
 #define S2MPG12_COUNT_BITS		20
+#define S2MPG12_COUNT_MAX		GENMASK(S2MPG12_COUNT_BITS - 1, 0)
+
+/* The least time between two resets for a stuck meter */
+#define S2MPG12_RESET_HOLDOFF_MS	(10 * 60 * MSEC_PER_SEC)
 
 /* 125 Hz: the rate Google uses, and ACC_COUNT then lasts 139 minutes */
 #define S2MPG12_INT_125HZ		4
@@ -78,6 +103,9 @@
 /* 31.25 Hz for the external channels, as stock programs them */
 #define S2MPG12_EXT_31P25HZ		2
 #define S2MPG12_FLUSH_PERIOD		(30 * 60 * HZ)
+/* The count can saturate legitimately after a window this long (sleep) */
+#define S2MPG12_SATURATE_US		((s64)S2MPG12_COUNT_MAX * 8 * USEC_PER_SEC / \
+					 (9 * S2MPG12_RATE_HZ))
 
 /*
  * The measured sample rate is used for a window of at least 20 samples,
@@ -165,6 +193,7 @@ struct s2mpg12_meter_variant {
 	const char *name;
 	const u32 *res_pw;
 	unsigned int mt_trim_reg;
+	bool ntc;		/* S2MPG13: the NTC engine shares the reset */
 };
 
 struct s2mpg12_meter_channel {
@@ -177,17 +206,52 @@ struct s2mpg12_meter_channel {
 	bool used;
 };
 
+/* A register field the configuration sets, read back on every latch */
+struct s2mpg12_meter_field {
+	u8 reg;
+	u8 mask;
+	u8 val;
+};
+
+#define S2MPG12_METER_FIELDS		(6 + S2MPG12_METER_CHANNELS)
+
+struct s2mpg12_meter_stats {
+	u64 latches;
+	u64 nominal_rate;	/* windows counted at the nominal rate */
+	u64 short_windows;	/* fewer samples than the time allows */
+	u64 reconfigs;		/* configuration found lost */
+	u64 resets;
+	u64 dropped;
+	u32 last_count;
+	s64 last_elapsed_us;
+};
+
 struct s2mpg12_meter {
 	struct device *dev;
 	struct regmap *regmap;
 	struct regmap *mt_trim;
 	unsigned int mt_trim_reg;
+	bool ntc;
 	struct mutex lock;	/* the latch and the channel totals */
 	struct delayed_work flush;
 	ktime_t last;		/* boot time of the last latch */
+	ktime_t last_reset;
+	bool reset_done;
 	unsigned int interval_ms;
+	u16 bucken;
+	bool ext;
+	struct s2mpg12_meter_field cfg[S2MPG12_METER_FIELDS];
+	unsigned int n_cfg;
+	u64 prev_acc[S2MPG12_METER_CHANNELS];
+	u32 prev_count;
+	struct s2mpg12_meter_stats stats;
 	struct s2mpg12_meter_channel ch[S2MPG12_METER_CHANNELS];
 };
+
+static bool reset_at_probe;
+module_param(reset_at_probe, bool, 0644);
+MODULE_PARM_DESC(reset_at_probe,
+		 "Reset the meter at probe, as Google's driver does (default: only when stuck)");
 
 static bool s2mpg12_meter_is_ext(u32 mux)
 {
@@ -292,13 +356,91 @@ static int s2mpg12_meter_snapshot(struct s2mpg12_meter *m, u64 *acc, u32 *count,
 	return 0;
 }
 
+/* The NTC engine's settings, which the meter reset must not lose */
+struct s2mpg13_meter_ntc {
+	unsigned int ctrl1;
+	unsigned int ctrl3;
+	u8 thr[S2MPG13_METER_NTC_THR_LEN];
+};
+
+static int s2mpg13_meter_ntc_read(struct s2mpg12_meter *m,
+				  struct s2mpg13_meter_ntc *ntc)
+{
+	int ret;
+
+	ret = regmap_read(m->regmap, S2MPG12_METER_CTRL1, &ntc->ctrl1);
+	if (ret)
+		return ret;
+	ret = regmap_read(m->regmap, S2MPG13_METER_CTRL3, &ntc->ctrl3);
+	if (ret)
+		return ret;
+
+	return regmap_bulk_read(m->regmap, S2MPG13_METER_NTC_THR, ntc->thr,
+				sizeof(ntc->thr));
+}
+
 /*
- * The meter software reset: pulse the reset bit in MT_TRIM, then turn the
- * meter back on. The configuration is written again afterwards.
+ * Stock resets the meter with the NTC engine running and its thresholds
+ * programmed, so they are expected to survive the reset. Should they not,
+ * write back what was there before and say so.
+ */
+static int s2mpg13_meter_ntc_restore(struct s2mpg12_meter *m,
+				     const struct s2mpg13_meter_ntc *old)
+{
+	struct s2mpg13_meter_ntc now;
+	int ret;
+
+	ret = s2mpg13_meter_ntc_read(m, &now);
+	if (ret)
+		return ret;
+
+	if (memcmp(now.thr, old->thr, sizeof(now.thr))) {
+		dev_warn(m->dev, "the reset changed the NTC thresholds (%*ph), restoring %*ph\n",
+			 (int)sizeof(now.thr), now.thr,
+			 (int)sizeof(old->thr), old->thr);
+		ret = regmap_bulk_write(m->regmap, S2MPG13_METER_NTC_THR,
+					old->thr, sizeof(old->thr));
+		if (ret)
+			return ret;
+	}
+
+	if ((now.ctrl1 ^ old->ctrl1) & S2MPG13_NTC_SAMP_RATE) {
+		dev_warn(m->dev, "the reset changed the NTC rate (CTRL1 %#x), restoring %#x\n",
+			 now.ctrl1, old->ctrl1);
+		ret = regmap_update_bits(m->regmap, S2MPG12_METER_CTRL1,
+					 S2MPG13_NTC_SAMP_RATE, old->ctrl1);
+		if (ret)
+			return ret;
+	}
+
+	/* Written right after a reset, as the NTC engine wants it */
+	if (now.ctrl3 != old->ctrl3) {
+		dev_warn(m->dev, "the reset changed the NTC channels (%#x), restoring %#x\n",
+			 now.ctrl3, old->ctrl3);
+		ret = regmap_write(m->regmap, S2MPG13_METER_CTRL3, old->ctrl3);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * The meter software reset: pulse the reset bit in MT_TRIM low, then turn
+ * the meter back on. The configuration is written again afterwards. The
+ * update goes through ACPM's read-modify-write, so the other bits of the
+ * MT_TRIM register keep their factory values.
  */
 static int s2mpg12_meter_reset(struct s2mpg12_meter *m)
 {
+	struct s2mpg13_meter_ntc ntc;
 	int ret;
+
+	if (m->ntc) {
+		ret = s2mpg13_meter_ntc_read(m, &ntc);
+		if (ret)
+			return ret;
+	}
 
 	ret = regmap_clear_bits(m->mt_trim, m->mt_trim_reg,
 				S2MPG12_MT_TRIM_METER_RST);
@@ -311,6 +453,16 @@ static int s2mpg12_meter_reset(struct s2mpg12_meter *m)
 
 	fsleep(S2MPG12_METER_RST_DELAY_US);
 
+	m->last_reset = ktime_get_boottime();
+	m->reset_done = true;
+	m->stats.resets++;
+
+	if (m->ntc) {
+		ret = s2mpg13_meter_ntc_restore(m, &ntc);
+		if (ret)
+			return ret;
+	}
+
 	return regmap_set_bits(m->regmap, S2MPG12_METER_CTRL1, S2MPG12_METER_EN);
 }
 
@@ -318,9 +470,8 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 {
 	struct regmap *regmap = m->regmap;
 	unsigned int meter_en = S2MPG12_METER_EN;
-	u16 bucken = 0;
 	u8 buf[2];
-	int i, bit, ret;
+	int i, ret;
 
 	ret = regmap_update_bits(regmap, S2MPG12_METER_CTRL1,
 				 S2MPG12_INT_SAMP_RATE,
@@ -336,14 +487,12 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 					 S2MPG12_MUXSEL, m->ch[i].mux);
 		if (ret)
 			return ret;
-		bit = s2mpg12_meter_bucken_bit(m->ch[i].mux);
-		if (bit >= 0)
-			bucken |= BIT(bit);
-		if (s2mpg12_meter_is_ext(m->ch[i].mux))
-			meter_en |= S2MPG12_EXT_METER_EN;
 	}
 
-	put_unaligned_le16(bucken, buf);
+	if (m->ext)
+		meter_en |= S2MPG12_EXT_METER_EN;
+
+	put_unaligned_le16(m->bucken, buf);
 	ret = regmap_bulk_write(regmap, S2MPG12_METER_BUCKEN1, buf, sizeof(buf));
 	if (ret)
 		return ret;
@@ -380,72 +529,247 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 	return regmap_set_bits(regmap, S2MPG12_METER_CTRL1, meter_en);
 }
 
-/* Reset and configure the meter, and start a new latch window */
-static int s2mpg12_meter_restart(struct s2mpg12_meter *m)
+/* Configure the meter and start a new latch window, dropping the current */
+static int s2mpg12_meter_start(struct s2mpg12_meter *m)
 {
 	u64 acc[S2MPG12_METER_CHANNELS];
 	s64 io_us;
 	u32 count;
 	int ret;
 
-	ret = s2mpg12_meter_reset(m);
-	if (ret)
-		return ret;
 	ret = s2mpg12_meter_configure(m);
 	if (ret)
 		return ret;
 
-	return s2mpg12_meter_snapshot(m, acc, &count, &m->last, &io_us);
+	ret = s2mpg12_meter_snapshot(m, acc, &count, &m->last, &io_us);
+	if (ret)
+		return ret;
+
+	m->prev_count = 0;
+
+	return 0;
+}
+
+/* Reset and configure the meter, and start a new latch window */
+static int s2mpg12_meter_restart(struct s2mpg12_meter *m)
+{
+	int ret;
+
+	ret = s2mpg12_meter_reset(m);
+	if (ret)
+		return ret;
+
+	return s2mpg12_meter_start(m);
+}
+
+/* The register fields s2mpg12_meter_configure() sets */
+static void s2mpg12_meter_add_field(struct s2mpg12_meter *m, u8 reg, u8 mask,
+				    u8 val)
+{
+	if (WARN_ON(m->n_cfg >= ARRAY_SIZE(m->cfg)))
+		return;
+
+	m->cfg[m->n_cfg++] = (struct s2mpg12_meter_field){ reg, mask, val };
+}
+
+static void s2mpg12_meter_init_fields(struct s2mpg12_meter *m)
+{
+	u8 ctrl1_mask = S2MPG12_METER_EN | S2MPG12_INT_SAMP_RATE;
+	u8 ctrl1 = S2MPG12_METER_EN |
+		   FIELD_PREP(S2MPG12_INT_SAMP_RATE, S2MPG12_INT_125HZ);
+	int i;
+
+	if (m->ext) {
+		ctrl1_mask |= S2MPG12_EXT_METER_EN;
+		ctrl1 |= S2MPG12_EXT_METER_EN;
+	}
+	s2mpg12_meter_add_field(m, S2MPG12_METER_CTRL1, ctrl1_mask, ctrl1);
+
+	if (m->ext)
+		s2mpg12_meter_add_field(m, S2MPG12_METER_CTRL2,
+					S2MPG12_EXT_CHANNEL_EN |
+					S2MPG12_EXT_SAMP_RATE,
+					S2MPG12_EXT_CHANNEL_EN |
+					FIELD_PREP(S2MPG12_EXT_SAMP_RATE,
+						   S2MPG12_EXT_31P25HZ));
+
+	s2mpg12_meter_add_field(m, S2MPG12_METER_CTRL4, 0xff, 0);
+	s2mpg12_meter_add_field(m, S2MPG12_METER_CTRL5, S2MPG12_ACC_MODE_HI, 0);
+	s2mpg12_meter_add_field(m, S2MPG12_METER_BUCKEN1, 0xff, m->bucken);
+	s2mpg12_meter_add_field(m, S2MPG12_METER_BUCKEN1 + 1, 0xff,
+				m->bucken >> 8);
+
+	for (i = 0; i < S2MPG12_METER_CHANNELS; i++)
+		if (m->ch[i].used)
+			s2mpg12_meter_add_field(m, S2MPG12_METER_MUXSEL(i),
+						S2MPG12_MUXSEL, m->ch[i].mux);
 }
 
 /*
- * A stuck meter shows a saturated count, or more samples than the time
- * since the last latch allows: the datasheet gives the internal clock a
- * 12.5% tolerance, and two more samples (16 ms) cover a slow latch.
+ * Read the configuration back: s2mpg13-adc resets the meter and stops it
+ * while it restarts the NTC engine, and anything else (a previous kernel,
+ * the bootloader after a warm reset) may have changed it. Returns the first
+ * field that differs, NULL if none, or an ERR_PTR.
  */
-static bool s2mpg12_meter_stuck(struct s2mpg12_meter *m, u32 count,
-				ktime_t now)
+static const struct s2mpg12_meter_field *
+s2mpg12_meter_check_config(struct s2mpg12_meter *m, u8 *val)
 {
-	s64 elapsed_ms = ktime_ms_delta(now, m->last);
+	u8 buf[S2MPG12_METER_CFG_LEN];
+	unsigned int i;
+	int ret;
 
-	if (count == GENMASK(S2MPG12_COUNT_BITS - 1, 0))
-		return true;
+	ret = regmap_bulk_read(m->regmap, S2MPG12_METER_CTRL1, buf, sizeof(buf));
+	if (ret)
+		return ERR_PTR(ret);
 
-	return count > div_s64(elapsed_ms * S2MPG12_RATE_HZ * 9, 8 * MSEC_PER_SEC) + 2;
+	for (i = 0; i < m->n_cfg; i++) {
+		const struct s2mpg12_meter_field *f = &m->cfg[i];
+
+		*val = buf[f->reg - S2MPG12_METER_CTRL1];
+		if ((*val & f->mask) != f->val)
+			return f;
+	}
+
+	return NULL;
 }
 
-/* Latch the accumulators and add them up; restart a stuck meter instead */
+/*
+ * A stuck meter shows a saturated count, more samples than the time since
+ * the last latch allows (the datasheet gives the internal clock a 12.5%
+ * tolerance, and two more samples, 16 ms, cover a slow latch), or exactly
+ * the values of the previous latch.
+ */
+static bool s2mpg12_meter_stuck(struct s2mpg12_meter *m, const u64 *acc,
+				u32 count, s64 elapsed_us)
+{
+	bool moving = false;
+	int i;
+
+	if (count == S2MPG12_COUNT_MAX)
+		return true;
+
+	if (count > div_s64(elapsed_us * S2MPG12_RATE_HZ * 9,
+			    8 * USEC_PER_SEC) + 2)
+		return true;
+
+	if (!count || count != m->prev_count)
+		return false;
+
+	for (i = 0; i < S2MPG12_METER_CHANNELS; i++) {
+		if (!m->ch[i].used)
+			continue;
+		if (acc[i] != m->prev_acc[i])
+			return false;
+		if (acc[i])
+			moving = true;
+	}
+
+	return moving;
+}
+
+/*
+ * At most one reset per S2MPG12_RESET_HOLDOFF_MS: on S2MPG13 each one also
+ * restarts the NTC engine, whose readings are missing for a round.
+ */
+static bool s2mpg12_meter_may_reset(struct s2mpg12_meter *m)
+{
+	return !m->reset_done ||
+	       ktime_ms_delta(ktime_get_boottime(), m->last_reset) >=
+	       S2MPG12_RESET_HOLDOFF_MS;
+}
+
+/* Fewer samples than the time allows: stopped or reset during the window */
+static bool s2mpg12_meter_short(u32 count, s64 elapsed_us)
+{
+	s64 expected = div_s64(elapsed_us * S2MPG12_RATE_HZ, USEC_PER_SEC);
+
+	return expected >= S2MPG12_RATE_MIN_COUNT &&
+	       (s64)count + 2 < div_s64(expected * 7, 8);
+}
+
+/* Latch the accumulators and add them up; recover a lost or stuck meter */
 static int s2mpg12_meter_latch(struct s2mpg12_meter *m)
 {
 	u64 acc[S2MPG12_METER_CHANNELS];
+	const struct s2mpg12_meter_field *f;
 	s64 elapsed_us, io_us;
 	bool rate_ok;
 	ktime_t now;
 	u32 count;
+	u8 val;
 	int i, ret;
 
 	lockdep_assert_held(&m->lock);
 
 	ret = s2mpg12_meter_snapshot(m, acc, &count, &now, &io_us);
+	if (ret == -ETIMEDOUT && s2mpg12_meter_may_reset(m)) {
+		dev_warn(m->dev, "meter does not latch, resetting it\n");
+		m->stats.dropped++;
+		return s2mpg12_meter_restart(m);
+	}
 	if (ret)
 		return ret;
 
-	if (s2mpg12_meter_stuck(m, count, now)) {
+	elapsed_us = ktime_us_delta(now, m->last);
+	m->stats.latches++;
+	m->stats.last_count = count;
+	m->stats.last_elapsed_us = elapsed_us;
+
+	f = s2mpg12_meter_check_config(m, &val);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	if (f) {
 		dev_warn_ratelimited(m->dev,
-				     "meter stuck (%u samples in %lld ms), resetting it\n",
-				     count, ktime_ms_delta(now, m->last));
+				     "meter register %#x is %#x, not %#x (mask %#x): configuring it again\n",
+				     f->reg, val, f->val, f->mask);
+		m->stats.reconfigs++;
+		m->stats.dropped++;
+		return s2mpg12_meter_start(m);
+	}
+
+	/* A long sleep without a latch: nothing wrong, but nothing to count */
+	if (count == S2MPG12_COUNT_MAX && elapsed_us >= S2MPG12_SATURATE_US) {
+		dev_info(m->dev, "no latch for %lld s, sample count saturated: window dropped\n",
+			 div_s64(elapsed_us, USEC_PER_SEC));
+		m->stats.dropped++;
+		goto next;
+	}
+
+	if (s2mpg12_meter_stuck(m, acc, count, elapsed_us)) {
+		m->stats.dropped++;
+		if (!s2mpg12_meter_may_reset(m)) {
+			dev_warn_ratelimited(m->dev,
+					     "meter stuck (%u samples in %lld ms) again since its reset, window dropped\n",
+					     count, div_s64(elapsed_us, USEC_PER_MSEC));
+			m->last = now;
+			m->prev_count = count;
+			memcpy(m->prev_acc, acc, sizeof(m->prev_acc));
+			return -ENODATA;
+		}
+		dev_warn(m->dev, "meter stuck (%u samples in %lld ms), resetting it\n",
+			 count, div_s64(elapsed_us, USEC_PER_MSEC));
 		return s2mpg12_meter_restart(m);
 	}
 
-	elapsed_us = ktime_us_delta(now, m->last);
+	if (s2mpg12_meter_short(count, elapsed_us)) {
+		dev_dbg(m->dev, "%u samples in %lld ms: the meter was stopped or reset\n",
+			count, div_s64(elapsed_us, USEC_PER_MSEC));
+		m->stats.short_windows++;
+	}
+
 	rate_ok = s2mpg12_meter_rate_ok(count, elapsed_us, io_us);
+	if (!rate_ok)
+		m->stats.nominal_rate++;
 
 	for (i = 0; i < S2MPG12_METER_CHANNELS; i++)
 		if (m->ch[i].used)
 			s2mpg12_meter_account(&m->ch[i], acc[i], count,
 					      elapsed_us, rate_ok);
 
+next:
 	m->last = now;
+	m->prev_count = count;
+	memcpy(m->prev_acc, acc, sizeof(m->prev_acc));
 
 	return 0;
 }
@@ -581,13 +905,44 @@ static const struct hwmon_chip_info s2mpg12_meter_chip_info = {
 	.info = s2mpg12_meter_info,
 };
 
+static int s2mpg12_meter_stats_show(struct seq_file *sf, void *data)
+{
+	struct s2mpg12_meter *m = sf->private;
+	const struct s2mpg12_meter_stats *st = &m->stats;
+	u64 rate_mhz = 0;
+
+	guard(mutex)(&m->lock);
+
+	if (st->last_elapsed_us > 0)
+		rate_mhz = div64_u64((u64)st->last_count * 1000 * USEC_PER_SEC,
+				     st->last_elapsed_us);
+
+	seq_printf(sf, "latches: %llu\n", st->latches);
+	seq_printf(sf, "last_count: %u\n", st->last_count);
+	seq_printf(sf, "last_elapsed_us: %lld\n", st->last_elapsed_us);
+	seq_printf(sf, "last_rate_mhz: %llu\n", rate_mhz);
+	seq_printf(sf, "nominal_rate_windows: %llu\n", st->nominal_rate);
+	seq_printf(sf, "short_windows: %llu\n", st->short_windows);
+	seq_printf(sf, "reconfigs: %llu\n", st->reconfigs);
+	seq_printf(sf, "resets: %llu\n", st->resets);
+	seq_printf(sf, "dropped_windows: %llu\n", st->dropped);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(s2mpg12_meter_stats);
+
+static void s2mpg12_meter_debugfs_remove(void *dir)
+{
+	debugfs_remove_recursive(dir);
+}
+
 static int s2mpg12_meter_parse(struct s2mpg12_meter *m,
 			       const struct s2mpg12_meter_variant *variant)
 {
 	struct device *dev = m->dev;
 	struct s2mpg12_meter_channel *ch;
 	u32 reg, mux, shunt;
-	int ret;
+	int bit, ret;
 
 	/* Boards that do not describe the meter leave it alone */
 	if (!dev_fwnode(dev))
@@ -633,6 +988,12 @@ static int s2mpg12_meter_parse(struct s2mpg12_meter *m,
 
 		ch->mux = mux;
 		ch->used = true;
+
+		bit = s2mpg12_meter_bucken_bit(mux);
+		if (bit >= 0)
+			m->bucken |= BIT(bit);
+		if (s2mpg12_meter_is_ext(mux))
+			m->ext = true;
 	}
 
 	for (reg = 0; reg < S2MPG12_METER_CHANNELS; reg++)
@@ -648,6 +1009,7 @@ static int s2mpg12_meter_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct s2mpg12_meter *m;
 	struct device *hwmon;
+	struct dentry *dir;
 	int ret;
 
 	/* matched by the cell's DT node (and so autoloaded), or by its name */
@@ -675,16 +1037,29 @@ static int s2mpg12_meter_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -ENODEV, "no mt_trim regmap\n");
 	m->mt_trim_reg = variant->mt_trim_reg;
 
+	m->ntc = variant->ntc;
+
 	ret = s2mpg12_meter_parse(m, variant);
 	if (ret)
 		return ret;
+	s2mpg12_meter_init_fields(m);
 
 	/*
-	 * Reset the meter, which a previous boot may have left stuck,
-	 * configure it, and throw away whatever was accumulated before.
+	 * Configure the meter and throw away whatever was accumulated before.
+	 * A meter a previous boot left stuck shows at the first latch and is
+	 * reset then, or here if it does not even latch; reset_at_probe resets
+	 * it here in any case, as Google's driver does.
 	 */
 	mutex_lock(&m->lock);
-	ret = s2mpg12_meter_restart(m);
+	if (reset_at_probe) {
+		ret = s2mpg12_meter_restart(m);
+	} else {
+		ret = s2mpg12_meter_start(m);
+		if (ret == -ETIMEDOUT) {
+			dev_warn(dev, "meter does not latch, resetting it\n");
+			ret = s2mpg12_meter_restart(m);
+		}
+	}
 	mutex_unlock(&m->lock);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to start the meter\n");
@@ -698,8 +1073,14 @@ static int s2mpg12_meter_probe(struct platform_device *pdev)
 	hwmon = devm_hwmon_device_register_with_info(dev, variant->name, m,
 						     &s2mpg12_meter_chip_info,
 						     NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
 
-	return PTR_ERR_OR_ZERO(hwmon);
+	/* What the latches found, for bring-up: /sys/kernel/debug/<dev>/stats */
+	dir = debugfs_create_dir(dev_name(dev), NULL);
+	debugfs_create_file("stats", 0444, dir, m, &s2mpg12_meter_stats_fops);
+
+	return devm_add_action_or_reset(dev, s2mpg12_meter_debugfs_remove, dir);
 }
 
 static const struct s2mpg12_meter_variant s2mpg12_variant = {
@@ -712,6 +1093,7 @@ static const struct s2mpg12_meter_variant s2mpg13_variant = {
 	.name = "s2mpg13",
 	.res_pw = s2mpg13_res_pw,
 	.mt_trim_reg = 0x34,
+	.ntc = true,
 };
 
 static const struct platform_device_id s2mpg12_meter_id[] = {
