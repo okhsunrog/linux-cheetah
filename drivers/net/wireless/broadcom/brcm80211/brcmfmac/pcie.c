@@ -93,6 +93,16 @@ MODULE_FIRMWARE(BRCMF_FW_DEFAULT_PATH "brcmfmac*-pcie.*.bin");
 MODULE_FIRMWARE(BRCMF_FW_DEFAULT_PATH "brcmfmac*-pcie.*.clm_blob");
 MODULE_FIRMWARE(BRCMF_FW_DEFAULT_PATH "brcmfmac*-pcie.*.txcap_blob");
 
+/*
+ * BCM4389 family: 0 keeps every power domain requested while the driver is
+ * bound; 1 releases the requests once the firmware runs, as Broadcom's
+ * driver does.
+ */
+static int brcmf_pcie_deep_sleep;
+module_param_named(deep_sleep, brcmf_pcie_deep_sleep, int, 0444);
+MODULE_PARM_DESC(deep_sleep,
+		 "BCM4389 family: 1 release the chip's power domains once the firmware runs (default 0: keep them on)");
+
 static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 	BRCMF_FW_ENTRY(BRCM_CC_43602_CHIP_ID, 0xFFFFFFFF, 43602),
 	BRCMF_FW_ENTRY(BRCM_CC_43465_CHIP_ID, 0xFFFFFFF0, 4366C),
@@ -382,6 +392,16 @@ struct brcmf_otp_params {
 	bool valid;
 };
 
+struct brcmf_pcie_reginfo {
+	u32 intmask;
+	u32 mailboxint;
+	u32 mailboxmask;
+	u32 h2d_mailbox_0;
+	u32 h2d_mailbox_1;
+	u32 int_d2h_db;
+	u32 int_fn0;
+};
+
 struct brcmf_pciedev_info {
 	bool restricted_dma;
 	enum brcmf_pcie_state state;
@@ -429,6 +449,15 @@ struct brcmf_pciedev_info {
 	struct brcmf_mp_device *settings;
 	struct brcmf_otp_params otp;
 	bool fwseed;
+	/*
+	 * Power domain requests released (brcmf_pcie_deep_sleep): the ARM/
+	 * backplane domain is requested around each TCM access, and the
+	 * PCIe core's registers are reached through reginfo_fast. Changed
+	 * under tcm_lock.
+	 */
+	bool srpwr_dynamic;
+	const struct brcmf_pcie_reginfo *reginfo_window;
+	struct brcmf_pcie_reginfo reginfo_fast;
 #ifdef DEBUG
 	u32 console_interval;
 	bool console_active;
@@ -498,16 +527,6 @@ static const u32 brcmf_ring_itemsize[BRCMF_NROF_COMMON_MSGRINGS] = {
 	BRCMF_D2H_MSGRING_CONTROL_COMPLETE_ITEMSIZE,
 	BRCMF_D2H_MSGRING_TX_COMPLETE_ITEMSIZE,
 	BRCMF_D2H_MSGRING_RX_COMPLETE_ITEMSIZE
-};
-
-struct brcmf_pcie_reginfo {
-	u32 intmask;
-	u32 mailboxint;
-	u32 mailboxmask;
-	u32 h2d_mailbox_0;
-	u32 h2d_mailbox_1;
-	u32 int_d2h_db;
-	u32 int_fn0;
 };
 
 static const struct brcmf_pcie_reginfo brcmf_reginfo_default = {
@@ -585,6 +604,60 @@ brcmf_pcie_write_reg32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
 
 
 /*
+ * With the power domain requests released, the chip may have its ARM/
+ * backplane domain off, and a TCM access needs it requested first, as
+ * Broadcom's driver does around each of its backplane accesses on these
+ * chips (dhd_bus_pcie_pwr_req() and dhd_bus_pcie_pwr_req_clear(), which
+ * only toggle that domain: the common backplane follows on its own).
+ */
+static void brcmf_pcie_tcm_pwr_get(struct brcmf_pciedev_info *devinfo)
+{
+	u32 reg = BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET +
+		  BRCMF_PCIE_PCIE2REG_POWERCTL;
+	u32 req = BRCMF_PCIE_SRPWR_DMN1_ARMBP << BRCMF_PCIE_SRPWR_REQON_SHIFT;
+	u32 up = BRCMF_PCIE_SRPWR_DMN1_ARMBP << BRCMF_PCIE_SRPWR_STATUS_SHIFT;
+	u32 val;
+
+	val = brcmf_pcie_read_reg32(devinfo, reg);
+	if (!(val & req))
+		brcmf_pcie_write_reg32(devinfo, reg, val | req);
+	if (readl_poll_timeout_atomic(devinfo->regs + reg, val, val & up, 1,
+				      BRCMF_PCIE_SRPWR_TIMEOUT_US))
+		dev_warn_ratelimited(&devinfo->pdev->dev,
+				     "backplane not up for a TCM access, powerctl 0x%08x\n",
+				     val);
+}
+
+static void brcmf_pcie_tcm_pwr_put(struct brcmf_pciedev_info *devinfo)
+{
+	u32 reg = BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET +
+		  BRCMF_PCIE_PCIE2REG_POWERCTL;
+	u32 req = BRCMF_PCIE_SRPWR_DMN1_ARMBP << BRCMF_PCIE_SRPWR_REQON_SHIFT;
+
+	brcmf_pcie_write_reg32(devinfo, reg,
+			       brcmf_pcie_read_reg32(devinfo, reg) & ~req);
+}
+
+static void brcmf_pcie_tcm_lock(struct brcmf_pciedev_info *devinfo,
+				unsigned long *flags)
+	__acquires(&devinfo->tcm_lock)
+{
+	spin_lock_irqsave(&devinfo->tcm_lock, *flags);
+	if (devinfo->srpwr_dynamic)
+		brcmf_pcie_tcm_pwr_get(devinfo);
+}
+
+static void brcmf_pcie_tcm_unlock(struct brcmf_pciedev_info *devinfo,
+				  unsigned long flags)
+	__releases(&devinfo->tcm_lock)
+{
+	if (devinfo->srpwr_dynamic)
+		brcmf_pcie_tcm_pwr_put(devinfo);
+	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+}
+
+
+/*
  * devinfo->tcm maps tcm_size bytes of the chip's backplane, starting at the
  * address in the BAR1 window register. The BCM4389 has 2.6 MiB of RAM at
  * 0x200000, which crosses the 4 MiB BAR, so for chips whose RAM does not fit
@@ -645,9 +718,9 @@ brcmf_pcie_read_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
 	unsigned long flags;
 	u8 val;
 
-	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_lock(devinfo, &flags);
 	val = ioread8(brcmf_pcie_tcm_addr(devinfo, mem_offset));
-	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_unlock(devinfo, flags);
 
 	return val;
 }
@@ -659,9 +732,9 @@ brcmf_pcie_read_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
 	unsigned long flags;
 	u16 val;
 
-	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_lock(devinfo, &flags);
 	val = ioread16(brcmf_pcie_tcm_addr(devinfo, mem_offset));
-	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_unlock(devinfo, flags);
 
 	return val;
 }
@@ -673,9 +746,9 @@ brcmf_pcie_write_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_lock(devinfo, &flags);
 	iowrite16(value, brcmf_pcie_tcm_addr(devinfo, mem_offset));
-	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_unlock(devinfo, flags);
 }
 
 
@@ -704,9 +777,9 @@ brcmf_pcie_read_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
 	unsigned long flags;
 	u32 val;
 
-	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_lock(devinfo, &flags);
 	val = ioread32(brcmf_pcie_tcm_addr(devinfo, mem_offset));
-	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_unlock(devinfo, flags);
 
 	return val;
 }
@@ -718,9 +791,9 @@ brcmf_pcie_write_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_lock(devinfo, &flags);
 	iowrite32(value, brcmf_pcie_tcm_addr(devinfo, mem_offset));
-	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_tcm_unlock(devinfo, flags);
 }
 
 
@@ -750,10 +823,10 @@ brcmf_pcie_copy_mem_todev(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 
 	while (len) {
 		chunk = brcmf_pcie_tcm_chunk(devinfo, mem_offset, len);
-		spin_lock_irqsave(&devinfo->tcm_lock, flags);
+		brcmf_pcie_tcm_lock(devinfo, &flags);
 		memcpy_toio(brcmf_pcie_tcm_addr(devinfo, mem_offset), srcaddr,
 			    chunk);
-		spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+		brcmf_pcie_tcm_unlock(devinfo, flags);
 		mem_offset += chunk;
 		srcaddr += chunk;
 		len -= chunk;
@@ -809,11 +882,11 @@ brcmf_pcie_copy_dev_tomem(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 
 	while (len) {
 		chunk = brcmf_pcie_tcm_chunk(devinfo, mem_offset, len);
-		spin_lock_irqsave(&devinfo->tcm_lock, flags);
+		brcmf_pcie_tcm_lock(devinfo, &flags);
 		brcmf_pcie_copy_tcm_chunk(brcmf_pcie_tcm_addr(devinfo,
 							      mem_offset),
 					  dstaddr, chunk);
-		spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+		brcmf_pcie_tcm_unlock(devinfo, flags);
 		mem_offset += chunk;
 		dstaddr += chunk;
 		len -= chunk;
@@ -889,6 +962,35 @@ static bool brcmf_pcie_has_srpwr(struct brcmf_pciedev_info *devinfo)
 	return brcmf_pcie_srpwr_domains(devinfo);
 }
 
+/*
+ * The PCIe core's registers as Broadcom's driver reaches them: in the core's
+ * own window at BAR0 + 0x2000 (PCI_16KB0_PCIREGS_OFFSET in si_corereg()),
+ * which does not go through the backplane, rather than through the BAR0
+ * window onto the backplane, which needs it powered.
+ */
+static void brcmf_pcie_use_fast_regs(struct brcmf_pciedev_info *devinfo,
+				     bool fast)
+{
+	struct brcmf_pcie_reginfo *f = &devinfo->reginfo_fast;
+
+	if (!fast) {
+		if (devinfo->reginfo == f)
+			WRITE_ONCE(devinfo->reginfo, devinfo->reginfo_window);
+		return;
+	}
+	if (devinfo->reginfo == f)
+		return;
+
+	devinfo->reginfo_window = devinfo->reginfo;
+	*f = *devinfo->reginfo;
+	f->intmask += BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET;
+	f->mailboxint += BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET;
+	f->mailboxmask += BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET;
+	f->h2d_mailbox_0 += BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET;
+	f->h2d_mailbox_1 += BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET;
+	WRITE_ONCE(devinfo->reginfo, f);
+}
+
 static void brcmf_pcie_srpwr_request(struct brcmf_pciedev_info *devinfo)
 {
 	u32 reg = BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET +
@@ -901,8 +1003,16 @@ static void brcmf_pcie_srpwr_request(struct brcmf_pciedev_info *devinfo)
 		  BRCMF_PCIE_64_PCIE2REG_DAR_POWERCTL;
 	u32 val;
 
+	unsigned long flags;
+
 	if (!brcmf_pcie_has_srpwr(devinfo))
 		return;
+
+	/* Back to holding every domain, from brcmf_pcie_srpwr_release() */
+	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	devinfo->srpwr_dynamic = false;
+	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+	brcmf_pcie_use_fast_regs(devinfo, false);
 
 	val = brcmf_pcie_read_reg32(devinfo, reg);
 	if (val == 0xffffffff) {
@@ -926,6 +1036,52 @@ static void brcmf_pcie_srpwr_request(struct brcmf_pciedev_info *devinfo)
 	req = BRCMF_PCIE_SRPWR_DMN1_ARMBP << BRCMF_PCIE_SRPWR_REQON_SHIFT;
 	if ((val & req) != req)
 		brcmf_pcie_write_reg32(devinfo, dar, val | req);
+}
+
+/*
+ * Broadcom's driver drops its power domain requests once the firmware is up
+ * (dhd_bus_init() clears them all, dhdpcie_readshared() the ARM/backplane
+ * one and its DAR copy) and from then on requests the ARM/backplane domain
+ * only around its own backplane accesses. brcmfmac keeps them all, which
+ * holds the chip's ARM, backplane and MAC domains powered for as long as
+ * the driver is bound. With deep_sleep set, release them.
+ */
+static void brcmf_pcie_srpwr_release(struct brcmf_pciedev_info *devinfo)
+{
+	u32 reg = BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET +
+		  BRCMF_PCIE_PCIE2REG_POWERCTL;
+	u32 dar = BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET +
+		  BRCMF_PCIE_64_PCIE2REG_DAR_POWERCTL;
+	u32 req = brcmf_pcie_srpwr_domains(devinfo) <<
+		  BRCMF_PCIE_SRPWR_REQON_SHIFT;
+	unsigned long flags;
+	u32 val;
+
+	if (!brcmf_pcie_deep_sleep || !brcmf_pcie_has_srpwr(devinfo))
+		return;
+
+	/* Doorbells and interrupt status must not need the backplane now */
+	brcmf_pcie_use_fast_regs(devinfo, true);
+
+	spin_lock_irqsave(&devinfo->tcm_lock, flags);
+	val = brcmf_pcie_read_reg32(devinfo, reg);
+	if (val != 0xffffffff) {
+		brcmf_pcie_write_reg32(devinfo, reg, val & ~req);
+		val = brcmf_pcie_read_reg32(devinfo, dar);
+		brcmf_pcie_write_reg32(devinfo, dar, val &
+				       ~(BRCMF_PCIE_SRPWR_DMN1_ARMBP <<
+					 BRCMF_PCIE_SRPWR_REQON_SHIFT));
+		devinfo->srpwr_dynamic = true;
+	}
+	spin_unlock_irqrestore(&devinfo->tcm_lock, flags);
+
+	if (devinfo->srpwr_dynamic) {
+		pci_info(devinfo->pdev, "power domain requests released, powerctl 0x%08x\n",
+			 brcmf_pcie_read_reg32(devinfo, reg));
+	} else {
+		pci_err(devinfo->pdev, "power control reads 0xffffffff, domains stay requested\n");
+		brcmf_pcie_use_fast_regs(devinfo, false);
+	}
 }
 
 /* The ARM CA7 needs host accesses through the BARs to be coherent. */
@@ -2189,6 +2345,9 @@ static int brcmf_pcie_reset(struct device *dev)
 		synchronize_irq(devinfo->pdev->irq);
 	cancel_delayed_work_sync(&devinfo->poll_work);
 
+	/* Everything from here on may touch the backplane */
+	brcmf_pcie_srpwr_request(devinfo);
+
 	brcmf_pcie_bus_console_read(devinfo, true);
 
 	brcmf_detach(dev);
@@ -3076,6 +3235,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 
 	brcmf_pcie_fwcon_timer(devinfo, true);
 
+	brcmf_pcie_srpwr_release(devinfo);
+
 	return;
 
 fail:
@@ -3485,6 +3646,10 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	if (devinfo->irq_allocated)
 		synchronize_irq(pdev->irq);
+
+	/* Everything from here on may touch the backplane */
+	if (devinfo->ci)
+		brcmf_pcie_srpwr_request(devinfo);
 
 	brcmf_bus_cancel_reset_work(bus);
 
