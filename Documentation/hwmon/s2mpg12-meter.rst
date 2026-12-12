@@ -49,7 +49,9 @@ back (CTRL1 to MUXSEL11) and writes it again when it differs; that window is
 dropped.
 
 A window longer than the sample counter's range (about 2 hours, e.g. a long
-suspend) saturates it; it is dropped as well.
+suspend) saturates it; it is dropped as well. The driver latches on suspend
+and resume, so the sleep is one window of its own, but it does not wake the
+system to latch: sleeps longer than that are not counted.
 
 Debugfs
 -------
