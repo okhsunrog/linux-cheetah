@@ -210,7 +210,8 @@ enum gs_decon_frames {
 /*
  * Read at each request and frame interrupt, so a change takes effect at
  * the next frame; the vblank source changes when vblank is next enabled.
- * With fbdev the console draws without commits: frames on every TE.
+ * The fbdev console takes part through dirty framebuffers: its writes
+ * become commits (gs_decon_dirty_mode_config_funcs).
  */
 static unsigned int frames = GS_DECON_FRAMES_CHANGE;
 module_param(frames, uint, 0644);
@@ -641,7 +642,7 @@ static unsigned int gs_decon_frames(struct gs_decon *dc)
 {
 	unsigned int mode = READ_ONCE(frames);
 
-	if (!dc->soc->frames_on_change || !dc->kms || fbdev ||
+	if (!dc->soc->frames_on_change || !dc->kms ||
 	    READ_ONCE(dc->going_down))
 		return GS_DECON_FRAMES_TE;
 	if (mode >= GS_DECON_FRAMES_CHANGE && !READ_ONCE(dc->te_ok))
@@ -1783,6 +1784,18 @@ static const struct drm_mode_config_funcs gs_decon_mode_config_funcs = {
 };
 
 /*
+ * With frames on change, a write into a scanout buffer shows only with a
+ * commit. Dirty framebuffers give the fbdev console a shadow buffer whose
+ * damage the fbdev helper turns into commits (DIRTYFB, at most 20 a
+ * second); clients that commit their flips are not affected.
+ */
+static const struct drm_mode_config_funcs gs_decon_dirty_mode_config_funcs = {
+	.fb_create = drm_gem_fb_create_with_dirty,
+	.atomic_check = drm_atomic_helper_check,
+	.atomic_commit = drm_atomic_helper_commit,
+};
+
+/*
  * Planes only on an active CRTC, so a CRTC turned off keeps scanning the
  * black frame; and the commit is done when its flip is, which the frame
  * start interrupt (or the flip timeout) signals.
@@ -1836,7 +1849,9 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 	drm->mode_config.min_height = dc->height;
 	drm->mode_config.max_height = dc->height;
 	drm->mode_config.preferred_depth = 24;
-	drm->mode_config.funcs = &gs_decon_mode_config_funcs;
+	drm->mode_config.funcs = dc->soc->frames_on_change ?
+				 &gs_decon_dirty_mode_config_funcs :
+				 &gs_decon_mode_config_funcs;
 	drm->mode_config.helper_private = &gs_decon_mode_config_helpers;
 
 	ret = drm_universal_plane_init(drm, &dc->plane, 1, &gs_decon_plane_funcs,
