@@ -113,6 +113,14 @@
 #define GS201_L1SS_T_POWER_ON_VALUE	20	/* 200 us */
 #define GS201_L1SS_CM_RESTORE_US	42
 
+/*
+ * Max snoop and no-snoop latency for an endpoint left at zero: 3 x 1048576
+ * ns, what Google's driver writes into the Broadcom Wi-Fi's LTR capability
+ * (MAX_SNOOP_LAT_SCALE_MS | MAX_SNOOP_LAT_VALUE_3 in exynos_pcie_rc_set_l1ss()).
+ */
+#define GS201_LTR_MAX_LAT		(FIELD_PREP(PCI_LTR_SCALE_MASK, 4) | \
+					 FIELD_PREP(PCI_LTR_VALUE_MASK, 3))
+
 /* SYSREG_HSI2 shareability control for this controller */
 #define GS201_SYSREG_SHARABLE_MASK	GENMASK(1, 0)
 #define GS201_SYSREG_SHARABLE_ENABLE	0x3
@@ -181,6 +189,11 @@ static bool cmu_acg_off;
 module_param(cmu_acg_off, bool, 0444);
 MODULE_PARM_DESC(cmu_acg_off,
 		 "Clear CMU_HSI2 automatic clock gating in stage 1, as Google's gs201 driver does (default: false)");
+
+static bool l1ss = true;
+module_param(l1ss, bool, 0444);
+MODULE_PARM_DESC(l1ss,
+		 "Advertise and enable L1 PM Substates on a link whose DT node has supports-clkreq (default: true)");
 
 /**
  * struct gs201_pcie_soc_data - what differs between the SoCs
@@ -1048,9 +1061,73 @@ static int gs201_pcie_msi_init(struct dw_pcie_rp *pp)
 	return 0;
 }
 
+/*
+ * A device may not report more latency tolerance than its LTR Max Latency
+ * registers allow, and there is no firmware here to program them: left at
+ * zero, the device reports none and the link never meets the
+ * LTR_L1.2_THRESHOLD, so it stops at L1.1. Set what Google's driver sets,
+ * as vmd does for its devices.
+ */
+static void gs201_pcie_set_ltr_max(struct pci_dev *pdev)
+{
+	u16 ctl, ltr;
+	u32 lat;
+
+	if (pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+		return;
+
+	/* The PCI core enabled LTR if the whole path supports it */
+	pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &ctl);
+	if (!(ctl & PCI_EXP_DEVCTL2_LTR_EN))
+		return;
+
+	ltr = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	if (!ltr)
+		return;
+
+	pci_read_config_dword(pdev, ltr + PCI_LTR_MAX_SNOOP_LAT, &lat);
+	if (lat & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK))
+		return;
+
+	pci_write_config_dword(pdev, ltr + PCI_LTR_MAX_SNOOP_LAT,
+			       GS201_LTR_MAX_LAT << 16 | GS201_LTR_MAX_LAT);
+	pci_dbg(pdev, "LTR max latency set to %#x\n", GS201_LTR_MAX_LAT);
+}
+
+static int gs201_pcie_enable_l1ss(struct pci_dev *pdev, void *data)
+{
+	gs201_pcie_set_ltr_max(pdev);
+
+	/* PCI-PM L1 PM Substates need the device in D0 (PCIe r6.0, 5.5.4) */
+	pci_set_power_state_locked(pdev, PCI_D0);
+	pci_enable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
+
+	return 0;
+}
+
+/*
+ * On devicetree platforms the PCI core enables only L0s and L1 by default.
+ * Google's driver enables L1.1 and L1.2 for the Wi-Fi once the link is up
+ * (exynos_pcie_rc_l1ss_ctrl(), called by bcmdhd), so do the same for every
+ * device below a root port that can drive CLKREQ#. The PCI core programs
+ * both ends' L1 PM Substates control from the capabilities (common mode
+ * restore time, T_POWER_ON, LTR_L1.2_THRESHOLD), and the sysfs link
+ * attributes and pcie_aspm.policy can still turn them off.
+ */
+static void gs201_pcie_host_post_init(struct dw_pcie_rp *pp)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+
+	if (!pci->l1ss_support)
+		return;
+
+	pci_walk_bus(pp->bridge->bus, gs201_pcie_enable_l1ss, NULL);
+}
+
 static const struct dw_pcie_host_ops gs201_pcie_host_ops = {
 	.init		= gs201_pcie_host_init,
 	.deinit		= gs201_pcie_host_deinit,
+	.post_init	= gs201_pcie_host_post_init,
 	.msi_init	= gs201_pcie_msi_init,
 };
 
@@ -1350,7 +1427,7 @@ static int gs201_pcie_probe(struct platform_device *pdev)
 		pci->num_lanes = 1;
 
 	/* L1 PM Substates need CLKREQ# between the root port and the device */
-	pci->l1ss_support = of_property_read_bool(np, "supports-clkreq");
+	pci->l1ss_support = l1ss && of_property_read_bool(np, "supports-clkreq");
 
 	platform_set_drvdata(pdev, gp);
 
