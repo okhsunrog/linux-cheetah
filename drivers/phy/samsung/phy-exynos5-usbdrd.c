@@ -1813,6 +1813,32 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 }
 
 /*
+ * Put the link back on the PIPE3 override that UTMI init sets up, with the
+ * PMA held in reset and the link's PIPE clock from the suspend clock, as
+ * for a USB 2 only controller.
+ */
+static void
+exynos5_usbdrd_gs201_pipe3_fallback(struct exynos5_usbdrd_phy *phy_drd)
+{
+	void __iomem *regs_base = phy_drd->reg_phy;
+	u32 reg;
+
+	reg = readl(regs_base + EXYNOS850_DRD_CLKRST);
+	reg &= ~CLKRST_LINK_PCLK_SEL;
+	writel(reg, regs_base + EXYNOS850_DRD_CLKRST);
+
+	reg = readl(regs_base + EXYNOS850_DRD_SECPMACTL);
+	reg |= (SECPMACTL_PMA_TRSV_SW_RST | SECPMACTL_PMA_CMN_SW_RST |
+		SECPMACTL_PMA_INIT_SW_RST);
+	writel(reg, regs_base + EXYNOS850_DRD_SECPMACTL);
+
+	exynos5_usbdrd_usb_v3p1_pipe_override(phy_drd);
+
+	/* nothing for an orientation change to redo */
+	phy_drd->pipe3_initialized = false;
+}
+
+/*
  * gs201 has the gs101 USBDP PHY, but its reference clock runs at 19.2 MHz
  * instead of 26 MHz, and the gs201 tables (PLL and CDR dividers in
  * particular) are only valid for that.
@@ -1820,17 +1846,32 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
  * Like Google's driver, carry on when the CDR hasn't locked: with nothing
  * on the lanes yet that is no reason to give up on SuperSpeed, and the
  * link trains (or falls back to USB 2) once the host is there.
+ *
+ * Without a PLL lock there is no PIPE clock, and an error here would fail
+ * the whole USB controller, USB 2 included. The USB link is often the only
+ * way into the phone, so leave the PMA off and the link on the PIPE3
+ * override instead, and report success: the controller then runs as
+ * before, at high-speed.
  */
 static int exynos5_usbdrd_gs201_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 {
-	if (phy_drd->extrefclk != EXYNOS5_FSEL_19MHZ2) {
+	int ret = -EINVAL;
+
+	if (phy_drd->extrefclk == EXYNOS5_FSEL_19MHZ2)
+		ret = __exynos5_usbdrd_gs101_pipe3_init(phy_drd, false);
+	else
 		dev_err(phy_drd->dev,
 			"PIPE3 tables need a 19.2 MHz reference clock (fsel %#x)\n",
 			phy_drd->extrefclk);
-		return -EINVAL;
+
+	if (ret) {
+		exynos5_usbdrd_gs201_pipe3_fallback(phy_drd);
+		dev_warn(phy_drd->dev,
+			 "PIPE3 init failed (%d), SuperSpeed off, USB 2 only\n",
+			 ret);
 	}
 
-	return __exynos5_usbdrd_gs101_pipe3_init(phy_drd, false);
+	return 0;
 }
 
 static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
