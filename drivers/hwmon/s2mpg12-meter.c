@@ -530,17 +530,37 @@ static int s2mpg12_meter_configure(struct s2mpg12_meter *m)
 	return regmap_set_bits(regmap, S2MPG12_METER_CTRL1, meter_en);
 }
 
-/* Configure the meter and start a new latch window, dropping the current */
+static const struct s2mpg12_meter_field *
+s2mpg12_meter_check_config(struct s2mpg12_meter *m, u8 *val);
+
+/*
+ * Configure the meter and start a new latch window, dropping the current.
+ * A field that does not read back as written right away is not checked
+ * any more, so that it cannot have the meter configured on every latch;
+ * CTRL1, with the enables, is always checked.
+ */
 static int s2mpg12_meter_start(struct s2mpg12_meter *m)
 {
 	u64 acc[S2MPG12_METER_CHANNELS];
+	const struct s2mpg12_meter_field *f;
 	s64 io_us;
 	u32 count;
+	u8 val;
 	int ret;
 
 	ret = s2mpg12_meter_configure(m);
 	if (ret)
 		return ret;
+
+	while ((f = s2mpg12_meter_check_config(m, &val))) {
+		if (IS_ERR(f))
+			return PTR_ERR(f);
+		if (f == &m->cfg[0])
+			break;
+		dev_warn(m->dev, "meter register %#x reads %#x after writing %#x (mask %#x): not checked\n",
+			 f->reg, val, f->val, f->mask);
+		m->cfg[f - m->cfg] = m->cfg[--m->n_cfg];
+	}
 
 	ret = s2mpg12_meter_snapshot(m, acc, &count, &m->last, &io_us);
 	if (ret)
