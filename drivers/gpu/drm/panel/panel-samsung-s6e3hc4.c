@@ -28,6 +28,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
@@ -78,6 +79,11 @@ struct s6e3hc4 {
 	 * guards the panel state below.
 	 */
 	struct mutex lock;
+	struct delayed_work hbm_off_work;
+	unsigned int hz;
+	bool hbm;
+	unsigned long hbm_until;
+	unsigned long hbm_retry;
 	struct delayed_work lhbm_off_work;
 	unsigned int lhbm_timeout_ms;
 	/* out of reset and sleep: commands reach the panel */
@@ -199,13 +205,13 @@ static void s6e3hc4_init(struct mipi_dsi_multi_context *ctx)
 /*
  * Operating features and refresh rate: Google's s6e3hc4_set_panel_feat()
  * with every feature written, as the vendor driver does on each enable,
- * for HS operation, HBM off, IRC on and a manual (fixed) refresh rate.
+ * for HS operation, IRC on and a manual (fixed) refresh rate.
  * 120 Hz runs with early exit and a fixed TE, 60 Hz without early exit
  * and with a changeable TE, as in Google's s6e3hc4_update_refresh_mode().
  * The panel takes the new rate at the next frame (0xf7 0x0f).
  */
 static void s6e3hc4_write_rate(struct mipi_dsi_multi_context *ctx,
-			       unsigned int hz)
+			       unsigned int hz, bool hbm)
 {
 	const bool early_exit = hz == 120;
 
@@ -242,14 +248,22 @@ static void s6e3hc4_write_rate(struct mipi_dsi_multi_context *ctx,
 	/* HS operation */
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xf2, 0x01);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0x60, 0x00);
-	/* early exit on/off */
-	if (early_exit)
+	/* Keep IRC on. See the S6E3HC4 HS tables in Google's panel driver. */
+	if (hbm && early_exit)
+		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x21, 0x00, 0x83, 0x03, 0x01);
+	else if (hbm)
+		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x21, 0x80, 0x83, 0x03, 0x01);
+	else if (early_exit)
 		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x21, 0x01, 0x83, 0x03, 0x03);
 	else
 		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x21, 0x81, 0x83, 0x03, 0x03);
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xb0, 0x00, 0x1e, 0xbd);
-	mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x00, 0x00, 0x00, 0x02,
-				     0x00, 0x06, 0x00, 0x16);
+	if (hbm)
+		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x00, 0x00, 0x00, 0x01,
+					     0x00, 0x03, 0x00, 0x0b);
+	else
+		mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x00, 0x00, 0x00, 0x02,
+					     0x00, 0x06, 0x00, 0x16);
 	/* manual frame rate: 0x00 = 120 Hz, 0x01 = 60 Hz */
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xbd, 0x21);
 	if (early_exit)
@@ -259,6 +273,121 @@ static void s6e3hc4_write_rate(struct mipi_dsi_multi_context *ctx,
 	s6e3hc4_freq_update(ctx);
 	s6e3hc4_lock_lvl2(ctx);
 }
+
+/*
+ * Full-panel sunlight boost is deliberately separate from both ordinary DBV
+ * and fingerprint illumination. Require a live policy client with a 3 s
+ * lease. At most 30 s on followed by at least 180 s off keeps total use
+ * below the stock 300 s per rolling 1800 s, even across shell restarts.
+ */
+static int s6e3hc4_end_boost(struct s6e3hc4 *ctx)
+{
+	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
+	int ret;
+
+	if (!ctx->hbm)
+		return 0;
+
+	cancel_delayed_work(&ctx->hbm_off_work);
+	ctx->hbm_retry = jiffies + 180 * HZ;
+	if (!ctx->prepared) {
+		ctx->hbm = false;
+		return 0;
+	}
+
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi,
+						  ctx->bl->props.brightness);
+	mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+				     S6E3HC4_WRCTRLD_BCTRL);
+	s6e3hc4_write_rate(&dsi, ctx->hz, false);
+	if (dsi.accum_err || ret < 0) {
+		mod_delayed_work(system_wq, &ctx->hbm_off_work, HZ);
+		return dsi.accum_err ?: ret;
+	}
+
+	ctx->hbm = false;
+	return 0;
+}
+
+static void s6e3hc4_hbm_off_work(struct work_struct *work)
+{
+	struct s6e3hc4 *ctx = container_of(to_delayed_work(work), struct s6e3hc4,
+					    hbm_off_work);
+
+	guard(mutex)(&ctx->lock);
+	s6e3hc4_end_boost(ctx);
+}
+
+static bool s6e3hc4_cool(const char *name, int limit)
+{
+	struct thermal_zone_device *zone = thermal_zone_get_zone_by_name(name);
+	int temp;
+
+	return !IS_ERR(zone) && !thermal_zone_get_temp(zone, &temp) &&
+		temp > 0 && temp < limit;
+}
+
+static ssize_t sunlight_boost_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct s6e3hc4 *ctx = bl_get_data(to_backlight_device(dev));
+
+	guard(mutex)(&ctx->lock);
+	return sysfs_emit(buf, "%u\n", ctx->hbm);
+}
+
+static ssize_t sunlight_boost_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct backlight_device *bl = to_backlight_device(dev);
+	struct s6e3hc4 *ctx = bl_get_data(bl);
+	struct mipi_dsi_multi_context dsi = { .dsi = ctx->dsi };
+	unsigned long now;
+	bool on;
+	int ret;
+
+	if (kstrtobool(buf, &on))
+		return -EINVAL;
+
+	guard(mutex)(&ctx->lock);
+	if (!on) {
+		ret = s6e3hc4_end_boost(ctx);
+		return ret ?: count;
+	}
+	if (!ctx->prepared || !ctx->hz || ctx->display_off || ctx->pixel_off ||
+	    ctx->lhbm || backlight_is_blank(bl) ||
+	    backlight_get_brightness(bl) != S6E3HC4_MAX_BRIGHTNESS)
+		return -EBUSY;
+
+	if (!s6e3hc4_cool("max170xx_battery", 38000) ||
+	    !s6e3hc4_cool("big-thermal", 75000)) {
+		s6e3hc4_end_boost(ctx);
+		return -EAGAIN;
+	}
+	now = jiffies;
+	if (time_before(now, ctx->hbm_retry))
+		return -EAGAIN;
+	if (!ctx->hbm) {
+		ctx->hbm_until = now + 30 * HZ;
+		ctx->hbm = true;
+		s6e3hc4_write_rate(&dsi, ctx->hz, true);
+		mipi_dsi_dcs_write_seq_multi(&dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					     S6E3HC4_WRCTRLD_BCTRL | S6E3HC4_WRCTRLD_HBM);
+		/* Stay at the low end of the HBM DBV range (2900..4095). */
+		ret = dsi.accum_err ?: mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, 3200);
+		if (ret < 0) {
+			s6e3hc4_end_boost(ctx);
+			return ret;
+		}
+	}
+	if (time_after_eq(now, ctx->hbm_until)) {
+		s6e3hc4_end_boost(ctx);
+		return -EAGAIN;
+	}
+	mod_delayed_work(system_wq, &ctx->hbm_off_work, min(3UL * HZ, ctx->hbm_until - now));
+	return count;
+}
+static DEVICE_ATTR_RW(sunlight_boost);
 
 /* DSC on, then the vendor PPS (DSI data type 0x0a), verbatim. */
 static void s6e3hc4_dsc(struct mipi_dsi_multi_context *ctx)
@@ -326,7 +455,9 @@ static int s6e3hc4_prepare(struct drm_panel *panel)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc3, 0x0c);	/* WQHD output */
 	s6e3hc4_lock_lvl2(&dsi_ctx);
 	/* the vendor driver cold-starts at 60 Hz */
-	s6e3hc4_write_rate(&dsi_ctx, 60);
+	s6e3hc4_write_rate(&dsi_ctx, 60, false);
+	ctx->hz = 60;
+	ctx->hbm = false;
 	/* normal brightness control, HBM off */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     S6E3HC4_WRCTRLD_BCTRL);
@@ -363,6 +494,7 @@ static int s6e3hc4_disable(struct drm_panel *panel)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	guard(mutex)(&ctx->lock);
+	s6e3hc4_end_boost(ctx);
 	s6e3hc4_lhbm_stop(ctx);
 	s6e3hc4_display_off(&dsi_ctx);
 	if (!dsi_ctx.accum_err)
@@ -377,6 +509,7 @@ static int s6e3hc4_unprepare(struct drm_panel *panel)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	guard(mutex)(&ctx->lock);
+	s6e3hc4_end_boost(ctx);
 	s6e3hc4_lhbm_stop(ctx);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 10);
@@ -411,7 +544,9 @@ static int s6e3hc4_set_refresh_rate(struct drm_panel *panel, unsigned int hz)
 	guard(mutex)(&ctx->lock);
 	if (!ctx->prepared)
 		return -ENODEV;
-	s6e3hc4_write_rate(&dsi_ctx, hz);
+	s6e3hc4_write_rate(&dsi_ctx, hz, ctx->hbm);
+	if (!dsi_ctx.accum_err)
+		ctx->hz = hz;
 
 	return dsi_ctx.accum_err;
 }
@@ -559,6 +694,8 @@ static ssize_t local_hbm_mode_store(struct device *dev,
 		s6e3hc4_lhbm_stop(ctx);
 		return count;
 	}
+	if (ctx->hbm)
+		return -EBUSY;
 	/* as Google's driver: only on a lit panel */
 	if (!ctx->prepared || ctx->display_off || ctx->pixel_off ||
 	    backlight_is_blank(bl) || !backlight_get_brightness(bl))
@@ -613,6 +750,7 @@ static ssize_t local_hbm_max_timeout_store(struct device *dev,
 static DEVICE_ATTR_RW(local_hbm_max_timeout);
 
 static struct attribute *s6e3hc4_bl_attrs[] = {
+	&dev_attr_sunlight_boost.attr,
 	&dev_attr_local_hbm_mode.attr,
 	&dev_attr_local_hbm_max_timeout.attr,
 	NULL
@@ -642,6 +780,7 @@ static int s6e3hc4_bl_update_locked(struct backlight_device *bl)
 	if (!ctx->prepared)
 		return 0;
 
+	s6e3hc4_end_boost(ctx);
 	if (backlight_is_blank(bl) || !brightness)
 		s6e3hc4_lhbm_stop(ctx);
 
@@ -819,6 +958,10 @@ static int s6e3hc4_probe(struct mipi_dsi_device *dsi)
 	ctx->bl = bl;
 	ctx->panel.backlight = bl;
 	/* after the backlight, so the timer is cancelled before it goes away */
+	ctx->hbm_retry = jiffies;
+	ret = devm_delayed_work_autocancel(dev, &ctx->hbm_off_work, s6e3hc4_hbm_off_work);
+	if (ret)
+		return ret;
 	ctx->lhbm_timeout_ms = S6E3HC4_LHBM_TIMEOUT_MS;
 	ret = devm_delayed_work_autocancel(dev, &ctx->lhbm_off_work,
 					   s6e3hc4_lhbm_off_work);
