@@ -10,6 +10,7 @@
  *  - points DPP0's read DMA at a new buffer and requests a shadow update,
  *    which the hardware applies at the next frame start; the first one
  *    also switches DPP0 from the bootloader's ARGB8888 to XRGB8888;
+ *  - optionally drives DQE0 on GS201 (see the dqe parameter in gs-dqe.c);
  *  - counts frame start interrupts, which in command mode come once per
  *    panel TE pulse while the hardware trigger is unmasked, and reports
  *    them as vblanks, and completes page flips once the shadow update has
@@ -63,6 +64,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -81,6 +83,7 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
+#include "gs-dqe.h"
 #include "gs-dsim.h"
 
 /* DECON main */
@@ -119,7 +122,6 @@
  * "BGRX8888" (4) is DRM_FORMAT_XRGB8888, and the bootloader's "BGRA8888"
  * (0) is DRM_FORMAT_ARGB8888. Its "XRGB8888" (7) swaps the channels.
  */
-#define IDMA_IMG_FORMAT_XRGB8888	4
 /* 0..7 are the 32-bit RGB formats */
 #define IDMA_IMG_FORMAT_LAST_8888	7
 #define RDMA_SRC_SIZE			0x0010
@@ -375,7 +377,9 @@ struct gs_decon {
 	struct drm_pending_vblank_event *event;
 	bool flip_pending;
 	dma_addr_t scanout;
-	bool xrgb;
+	u32 dma_format;
+	u32 flip_mask;
+	struct gs_dqe dqe;
 	struct delayed_work flip_timeout;
 
 	u64 fs_count;
@@ -549,10 +553,10 @@ static bool gs_decon_flip_latched(struct gs_decon *dc, unsigned int poll_us)
 
 	if (!poll_us)
 		return !(readl(dc->regs + DECON_SHD_REG_UP_REQ) &
-			 dc->soc->shadow_update_mask);
+			 dc->flip_mask);
 
 	return !readl_poll_timeout_atomic(dc->regs + DECON_SHD_REG_UP_REQ, req,
-					  !(req & dc->soc->shadow_update_mask), 1, poll_us);
+					  !(req & dc->flip_mask), 1, poll_us);
 }
 
 static irqreturn_t gs_decon_fs_irq(int irq, void *data)
@@ -642,31 +646,37 @@ static void gs_decon_flip_timeout(struct work_struct *work)
  * Points DPP0 at @addr and asks DECON to take it at the next frame start.
  * The caller holds dc->lock.
  */
-static void gs_decon_set_scanout_locked(struct gs_decon *dc, dma_addr_t addr,
-					u32 pitch)
+static void gs_decon_request_locked(struct gs_decon *dc, bool color)
 {
-	/*
-	 * The bootloader scans out ARGB8888; DRM buffers are XRGB8888, whose
-	 * fourth byte is undefined. Switch with the first DRM buffer, in the
-	 * same shadow update, so the boot picture stays until then.
-	 */
-	if (!dc->xrgb && addr != dc->boot_fb.start) {
+	dc->flip_mask = dc->soc->shadow_update_mask;
+	if (color)
+		dc->flip_mask |= GS_DQE_SHADOW;
+	writel(readl(dc->regs + DECON_SHD_REG_UP_REQ) | dc->flip_mask,
+	       dc->regs + DECON_SHD_REG_UP_REQ);
+	dc->flip_pending = true;
+}
+
+static void gs_decon_set_scanout_locked(struct gs_decon *dc, dma_addr_t addr,
+					u32 pitch, bool ten, bool color)
+{
+	u32 format = ten ? GS_DMA_BGRA1010102 : GS_DMA_XRGB8888;
+
+	/* Switch format and address in the same shadow update. */
+	if (dc->dma_format != format) {
 		u32 ctrl = readl(dc->dma + RDMA_IN_CTRL_0);
 
 		ctrl &= ~IDMA_IMG_FORMAT;
-		ctrl |= FIELD_PREP(IDMA_IMG_FORMAT, IDMA_IMG_FORMAT_XRGB8888);
+		ctrl |= FIELD_PREP(IDMA_IMG_FORMAT, format);
 		writel(ctrl, dc->dma + RDMA_IN_CTRL_0);
-		dc->xrgb = true;
+		dc->dma_format = format;
 	}
 
 	/* G4's source width includes row padding, in pixels, not bytes. */
 	if (dc->soc->padded_pitch)
 		writel(pitch / 4, dc->dma + RDMA_SRC_SIZE);
 	writel(lower_32_bits(addr), dc->dma + RDMA_BASEADDR_Y8);
-	writel(readl(dc->regs + DECON_SHD_REG_UP_REQ) | dc->soc->shadow_update_mask,
-	       dc->regs + DECON_SHD_REG_UP_REQ);
 	dc->scanout = addr;
-	dc->flip_pending = true;
+	gs_decon_request_locked(dc, color);
 }
 
 /*
@@ -691,11 +701,12 @@ static void gs_decon_park(struct gs_decon *dc)
 	}
 
 	spin_lock_irqsave(&dc->lock, flags);
-	gs_decon_set_scanout_locked(dc, dc->boot_fb.start, dc->pitch);
+	gs_decon_set_scanout_locked(dc, dc->boot_fb.start, dc->pitch, false,
+				    gs_dqe_update(&dc->dqe, NULL, false));
 	spin_unlock_irqrestore(&dc->lock, flags);
 
 	if (readl_poll_timeout(dc->regs + DECON_SHD_REG_UP_REQ, val,
-			       !(val & dc->soc->shadow_update_mask), 1000, 40000))
+			       !(val & dc->flip_mask), 1000, 40000))
 		dev_warn(dc->dev, "boot framebuffer not taken yet\n");
 }
 
@@ -955,14 +966,19 @@ static void gs_decon_plane_atomic_update(struct drm_plane *plane,
 {
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
 	struct gs_decon *dc = drm_to_decon(plane->dev);
+	struct drm_crtc_state *crtc_state;
 	unsigned long flags;
+	bool color, ten;
 
 	if (!new->fb || !new->visible)
 		return;
 
+	crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
+	ten = gs_dqe_10bit(new->fb->format->format);
 	spin_lock_irqsave(&dc->lock, flags);
+	color = gs_dqe_update(&dc->dqe, crtc_state, ten);
 	gs_decon_set_scanout_locked(dc, drm_fb_dma_get_gem_addr(new->fb, new, 0),
-				    new->fb->pitches[0]);
+				    new->fb->pitches[0], ten, color);
 	spin_unlock_irqrestore(&dc->lock, flags);
 }
 
@@ -988,6 +1004,8 @@ static const struct drm_plane_funcs gs_decon_plane_funcs = {
 
 static const u32 gs_decon_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XRGB2101010,
+	DRM_FORMAT_ARGB2101010,
 };
 
 static int gs_decon_crtc_atomic_check(struct drm_crtc *crtc,
@@ -997,6 +1015,11 @@ static int gs_decon_crtc_atomic_check(struct drm_crtc *crtc,
 	struct drm_crtc_state *new = drm_atomic_get_new_crtc_state(state, crtc);
 	struct gs_decon *dc = drm_to_decon(crtc->dev);
 	unsigned int hz;
+
+	if (new->color_mgmt_changed &&
+	    (gs_dqe_check_lut(new->degamma_lut, true) ||
+	     gs_dqe_check_lut(new->gamma_lut, false)))
+		return -EINVAL;
 
 	if (new->enable) {
 		hz = gs_decon_mode_hz(dc, &new->mode);
@@ -1041,13 +1064,17 @@ static void gs_decon_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct gs_decon *dc = drm_to_decon(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
+	struct drm_plane_state *plane = drm_atomic_get_new_plane_state(state, crtc->primary);
 	unsigned long flags;
 
-	if (!event)
-		return;
-	crtc->state->event = NULL;
-
+	/* LUT-only commits can omit the primary plane. */
 	spin_lock_irqsave(&dc->lock, flags);
+	if (!plane && gs_dqe_update(&dc->dqe, crtc->state, dc->dqe.ten_bit))
+		gs_decon_request_locked(dc, true);
+
+	if (!event)
+		goto out;
+	crtc->state->event = NULL;
 	if (crtc->state->active && dc->flip_pending &&
 	    !drm_crtc_vblank_get(crtc)) {
 		/* completed by the frame start that takes the new address */
@@ -1061,6 +1088,7 @@ static void gs_decon_crtc_atomic_flush(struct drm_crtc *crtc,
 		drm_crtc_send_vblank_event(crtc, event);
 		spin_unlock(&crtc->dev->event_lock);
 	}
+out:
 	spin_unlock_irqrestore(&dc->lock, flags);
 }
 
@@ -1232,10 +1260,18 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 
 	ret = drm_universal_plane_init(drm, &dc->plane, 1, &gs_decon_plane_funcs,
 				       gs_decon_formats,
-				       ARRAY_SIZE(gs_decon_formats), NULL,
+				       dc->dqe.mode == GS_DQE_10BIT ?
+				       ARRAY_SIZE(gs_decon_formats) : 1, NULL,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
+	if (dc->dqe.mode == GS_DQE_10BIT) {
+		/* Even AR30 is opaque on the only plane. */
+		ret = drm_plane_create_blend_mode_property(&dc->plane,
+							   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+		if (ret)
+			return ret;
+	}
 	drm_plane_helper_add(&dc->plane, &gs_decon_plane_helper_funcs);
 
 	ret = drm_crtc_init_with_planes(drm, &dc->crtc, &dc->plane, NULL,
@@ -1243,6 +1279,8 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&dc->crtc, &gs_decon_crtc_helper_funcs);
+	if (dc->dqe.mode >= GS_DQE_LUT)
+		drm_crtc_enable_color_mgmt(&dc->crtc, GS_DQE_POINTS, false, GS_DQE_POINTS);
 
 	ret = drm_encoder_init(drm, &dc->encoder, &gs_decon_encoder_funcs,
 			       DRM_MODE_ENCODER_DSI, NULL);
@@ -1477,12 +1515,20 @@ static int gs_decon_probe(struct platform_device *pdev)
 	dc->start = ktime_get();
 	dc->frame_count_start = readl(dc->regs + DECON_FRAME_COUNT);
 
-	if (stage < GS_DECON_STAGE_MEASURE)
+	if (stage < GS_DECON_STAGE_MEASURE && !gs_dqe_requested())
 		return 0;
 
 	ret = gs_decon_check_boot_state(dc);
 	if (ret)
 		return ret;
+
+	if (gs_dqe_requested() && dc->soc == &gs201_decon_data) {
+		ret = gs_dqe_probe(pdev, &dc->dqe, dc->regs);
+		if (ret)
+			return ret;
+	}
+	if (stage < GS_DECON_STAGE_MEASURE)
+		return 0;
 
 	/*
 	 * Frames, and so frame start interrupts, only come while the
@@ -1516,7 +1562,7 @@ static int gs_decon_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -ENODEV,
 					     "DPP0 format %u is not 32-bit RGB\n",
 					     format);
-		dc->xrgb = format == IDMA_IMG_FORMAT_XRGB8888;
+		dc->dma_format = format;
 
 		ret = gs_decon_get_dsim(dc);
 		if (ret)

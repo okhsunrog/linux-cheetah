@@ -36,9 +36,23 @@ config DRM_GS_DECON
 	  between 60 and 120 Hz through the DSIM driver. It replaces
 	  simpledrm.
 
+	  On GS201 the optional dqe parameter selects boot diagnostics
+	  (1), 65-point KMS color tables (2), or tables plus 10-bit
+	  scanout (3). The default (0) skips both extra MMIO regions.
+
 	  This is a bring-up driver. For debugging, the stage module
 	  parameter limits it to logging the hardware state (0) or to
 	  counting frame interrupts (1).
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called gs-decon.
+
+config DRM_GS_DQE_KUNIT_TEST
+	tristate "KUnit tests for GS201 display color conversion" if !KUNIT_ALL_TESTS
+	depends on DRM && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test conversion of DRM color values to GS201 LUT entries,
+	  channel packing, blob validation and format selection.
+	  These tests run without any display hardware or MMIO access.
+	  If built as a module, it is called gs-dqe-test.
