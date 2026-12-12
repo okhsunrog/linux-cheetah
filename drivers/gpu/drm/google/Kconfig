@@ -56,3 +56,14 @@ config DRM_GS_DQE_KUNIT_TEST
 	  channel packing, blob validation and format selection.
 	  These tests run without any display hardware or MMIO access.
 	  If built as a module, it is called gs-dqe-test.
+
+config DRM_GS_WAKE_KUNIT_TEST
+	tristate "KUnit tests for GS display wake history" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test capture boundaries and retention across panel transitions.
+	  Check that ordinary brightness writes are ignored after enable,
+	  that failed cycles stop recording and that history wraps without
+	  overwriting the first commands of an incomplete transition.
+	  Does not require a DSI host, a display or MMIO access.

@@ -9,6 +9,8 @@
 
 #include <linux/types.h>
 
+#include "gs-wake.h"
+
 struct device;
 struct device_node;
 struct gs_dsim;
@@ -22,6 +24,8 @@ int gs_dsim_set_refresh_rate(struct gs_dsim *dsim, unsigned int hz);
 
 int gs_dsim_panel_sleep(struct gs_dsim *dsim);
 int gs_dsim_panel_wake(struct gs_dsim *dsim, bool enable);
+
+void gs_dsim_wake_event(struct gs_dsim *dsim, enum gs_wake_event event, int value);
 
 bool gs_dsim_take_underrun(struct gs_dsim *dsim);
 

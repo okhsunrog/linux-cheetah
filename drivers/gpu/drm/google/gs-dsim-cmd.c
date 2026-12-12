@@ -25,15 +25,20 @@
  * shares with gs101.
  */
 
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_panel.h>
@@ -150,6 +155,137 @@ struct gs_dsim {
 	const struct gs_dsim_rate *rate;
 	/* the set the bootloader's timers matched */
 	const struct gs_dsim_rate *rates;
+
+	struct dentry *debugfs;
+	/* Serialises snapshots with command and IRQ samples. */
+	spinlock_t history_lock;
+	struct gs_wake_history *history;
+};
+
+/*
+ * Passive, bounded history. No extra panel commands, register reads or
+ * logging in the IRQ path. The lock is innermost under either the DECON
+ * IRQ lock or the DSIM command mutex. Readers format a private snapshot.
+ */
+static void gs_dsim_record(struct gs_dsim *dsim, const struct gs_wake_sample *sample)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dsim->history_lock, flags);
+	gs_wake_append(dsim->history, sample);
+	spin_unlock_irqrestore(&dsim->history_lock, flags);
+}
+
+void gs_dsim_wake_event(struct gs_dsim *dsim, enum gs_wake_event event, int value)
+{
+	if (dsim->history)
+		gs_dsim_record(dsim, &(struct gs_wake_sample) {
+			.ns = ktime_get_ns(), .event = event, .value = value,
+		});
+}
+EXPORT_SYMBOL_GPL(gs_dsim_wake_event);
+
+static void gs_dsim_record_tx(struct gs_dsim *dsim, const struct mipi_dsi_msg *msg,
+			      u64 start, int ret)
+{
+	struct gs_wake_sample s = {
+		.ns = start,
+		.duration_us = div_u64(ktime_get_ns() - start, NSEC_PER_USEC),
+		.event = GS_WAKE_TX,
+		.value = ret,
+	};
+
+	if (gs_wake_packet(&s, msg->type, msg->tx_buf, msg->tx_len))
+		gs_dsim_record(dsim, &s);
+}
+
+static const char * const gs_wake_names[] = {
+	[GS_WAKE_SLEEP] = "sleep_begin",
+	[GS_WAKE_ASLEEP] = "sleep_end",
+	[GS_WAKE_PREPARE] = "prepare_begin",
+	[GS_WAKE_PREPARED] = "prepare_end",
+	[GS_WAKE_BLACK] = "black",
+	[GS_WAKE_ARM] = "black_request",
+	[GS_WAKE_START] = "frame_start",
+	[GS_WAKE_LATCH] = "latch",
+	[GS_WAKE_DONE] = "frame_done",
+	[GS_WAKE_WAIT] = "black_wait",
+	[GS_WAKE_ENABLE] = "enable_begin",
+	[GS_WAKE_ENABLED] = "enable_end",
+	[GS_WAKE_RATE] = "plane_hz",
+	[GS_WAKE_PLANE] = "plane",
+	[GS_WAKE_TIMEOUT] = "flip_timeout",
+	[GS_WAKE_TX] = "tx",
+};
+
+static int gs_wake_show(struct seq_file *m, void *unused)
+{
+	struct gs_wake_history *h = m->private;
+	u64 n = h->number - min_t(u64, h->number, ARRAY_SIZE(h->cycles));
+
+	seq_puts(m, "# monotonic_ns event value duration_us dcs_prefix\n");
+	while (n < h->number) {
+		const struct gs_wake_cycle *cycle = gs_wake_cycle(h, ++n);
+		unsigned int i;
+
+		seq_printf(m, "cycle %llu dropped %u\n", n, cycle->dropped);
+		for (i = 0; i < cycle->count; i++) {
+			const struct gs_wake_sample *s = &cycle->samples[i];
+
+			seq_printf(m, "%llu %s ", s->ns, gs_wake_names[s->event]);
+			if (s->event == GS_WAKE_ARM || s->event == GS_WAKE_PLANE)
+				seq_printf(m, "0x%08x", (u32)s->value);
+			else if (s->event == GS_WAKE_START || s->event == GS_WAKE_DONE)
+				seq_printf(m, "%u", (u32)s->value);
+			else
+				seq_printf(m, "%d", s->value);
+			if (s->event == GS_WAKE_TX) {
+				seq_printf(m, " %u ", s->duration_us);
+				if (s->len)
+					seq_printf(m, "%*phN", s->len, s->bytes);
+				else
+					seq_puts(m, "pps");
+			}
+			seq_putc(m, '\n');
+		}
+	}
+	return 0;
+}
+
+static int gs_wake_open(struct inode *inode, struct file *file)
+{
+	struct gs_dsim *dsim = inode->i_private;
+	struct gs_wake_history *copy;
+	unsigned long flags;
+	int ret;
+
+	copy = kvmalloc_obj(*copy);
+	if (!copy)
+		return -ENOMEM;
+	spin_lock_irqsave(&dsim->history_lock, flags);
+	memcpy(copy, dsim->history, sizeof(*copy));
+	spin_unlock_irqrestore(&dsim->history_lock, flags);
+
+	ret = single_open(file, gs_wake_show, copy);
+	if (ret)
+		kvfree(copy);
+	return ret;
+}
+
+static int gs_wake_release(struct inode *inode, struct file *file)
+{
+	struct seq_file *m = file->private_data;
+
+	kvfree(m->private);
+	return single_release(inode, file);
+}
+
+static const struct file_operations gs_wake_fops = {
+	.owner = THIS_MODULE,
+	.open = gs_wake_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = gs_wake_release,
 };
 
 static struct platform_driver gs_dsim_driver;
@@ -367,9 +503,12 @@ static ssize_t gs_dsim_transfer(struct mipi_dsi_host *host,
 	struct mipi_dsi_packet packet;
 	const u8 *p, *end;
 	u32 word;
+	u64 start = 0;
 	int ret;
 
 	if (!READ_ONCE(allow_tx)) {
+		if (dsim->history && READ_ONCE(dsim->history->recording))
+			gs_dsim_record_tx(dsim, msg, ktime_get_ns(), -EPERM);
 		dev_dbg_ratelimited(dsim->dev,
 				    "not sending packet 0x%02x: allow_tx is off\n",
 				    msg->type);
@@ -388,13 +527,17 @@ static ssize_t gs_dsim_transfer(struct mipi_dsi_host *host,
 	}
 
 	ret = mipi_dsi_create_packet(&packet, msg);
-	if (ret)
+	if (!ret && packet.payload_length > DSIM_MAX_PL_FIFO)
+		ret = -EINVAL;
+	if (ret) {
+		if (dsim->history && READ_ONCE(dsim->history->recording))
+			gs_dsim_record_tx(dsim, msg, ktime_get_ns(), ret);
 		return ret;
-
-	if (packet.payload_length > DSIM_MAX_PL_FIFO)
-		return -EINVAL;
+	}
 
 	mutex_lock(&dsim->lock);
+	if (dsim->history && READ_ONCE(dsim->history->recording))
+		start = ktime_get_ns();
 
 	/*
 	 * With packet go enabled the FIFOs hold packets until software
@@ -444,6 +587,8 @@ timeout:
 		packet.header[0], packet.header[1]);
 	gs_dsim_dump(dsim);
 out:
+	if (start)
+		gs_dsim_record_tx(dsim, msg, start, ret);
 	mutex_unlock(&dsim->lock);
 	return ret;
 }
@@ -618,8 +763,10 @@ int gs_dsim_panel_sleep(struct gs_dsim *dsim)
 	if (!READ_ONCE(allow_tx))
 		return -EPERM;
 
+	gs_dsim_wake_event(dsim, GS_WAKE_SLEEP, dsim->rate ? dsim->rate->hz : 0);
 	drm_panel_disable(dsim->panel);
 	drm_panel_unprepare(dsim->panel);
+	gs_dsim_wake_event(dsim, GS_WAKE_ASLEEP, dsim->panel->prepared ? -EIO : 0);
 	if (dsim->panel->prepared) {
 		dev_err(dsim->dev, "panel did not go to sleep\n");
 		return -EIO;
@@ -650,15 +797,21 @@ int gs_dsim_panel_wake(struct gs_dsim *dsim, bool enable)
 		return -ENODEV;
 
 	if (enable) {
+		gs_dsim_wake_event(dsim, GS_WAKE_ENABLE, 0);
 		drm_panel_enable(dsim->panel);
+		gs_dsim_wake_event(dsim, GS_WAKE_ENABLED, dsim->panel->enabled ? 0 : -EIO);
 		return dsim->panel->enabled ? 0 : -EIO;
 	}
 
-	if (!READ_ONCE(allow_tx))
+	gs_dsim_wake_event(dsim, GS_WAKE_PREPARE, 0);
+	if (!READ_ONCE(allow_tx)) {
+		gs_dsim_wake_event(dsim, GS_WAKE_PREPARED, -EPERM);
 		return -EPERM;
+	}
 	if (dsim->rate && dsim->rate != cold)
 		gs_dsim_write_timers(dsim, cold);
 	drm_panel_prepare(dsim->panel);
+	gs_dsim_wake_event(dsim, GS_WAKE_PREPARED, dsim->panel->prepared ? 0 : -EIO);
 	if (!dsim->panel->prepared) {
 		dev_err(dsim->dev, "panel cold init failed\n");
 		return -EIO;
@@ -701,6 +854,7 @@ static int gs_dsim_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gs_dsim *dsim;
+	struct device_node *panel;
 	u32 underrun, te_ctrl1;
 	int ret, i, j;
 
@@ -740,12 +894,23 @@ static int gs_dsim_probe(struct platform_device *pdev)
 		dev_info(dev, "unknown link timers (UNDERRUN_CTRL 0x%08x): no rate switching\n",
 			 underrun);
 
+	spin_lock_init(&dsim->history_lock);
+	panel = of_get_compatible_child(dev->of_node, "samsung,s6e3hc4");
+	if (panel && debugfs_initialized())
+		dsim->history = devm_kzalloc(dev, sizeof(*dsim->history),
+					     GFP_KERNEL | __GFP_NOWARN);
+	of_node_put(panel);
+
 	dsim->host.dev = dev;
 	dsim->host.ops = &gs_dsim_host_ops;
 	ret = mipi_dsi_host_register(&dsim->host);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register DSI host\n");
 
+	if (dsim->history) {
+		dsim->debugfs = debugfs_create_dir(dev_name(dev), NULL);
+		debugfs_create_file("wake_history", 0400, dsim->debugfs, dsim, &gs_wake_fops);
+	}
 	return 0;
 }
 
@@ -753,6 +918,7 @@ static void gs_dsim_remove(struct platform_device *pdev)
 {
 	struct gs_dsim *dsim = platform_get_drvdata(pdev);
 
+	debugfs_remove(dsim->debugfs);
 	mipi_dsi_host_unregister(&dsim->host);
 	drm_panel_put(dsim->panel);
 }
