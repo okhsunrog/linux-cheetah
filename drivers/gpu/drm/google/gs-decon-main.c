@@ -17,7 +17,8 @@
  *    been taken;
  *  - switches between 60 and 120 Hz without a modeset, through the DSIM
  *    driver (link timers and the panel, gs-dsim.h), with memory bus and
- *    display clock floors from the ACPM DVFS clocks at 120 Hz.
+ *    display clock floors from the ACPM DVFS clocks (on gs201 at 60 Hz
+ *    too, where the memory interface scales below the 60 Hz needs).
  *
  * It never stops DECON, never touches the DPU clocks or power domains, so
  * the DPU is never powered down under a running DECON. With the CRTC off
@@ -157,15 +158,6 @@
 /* A rate switch starts right after a frame; one at 60 Hz takes 16.7 ms. */
 #define GS_DECON_FRAME_DONE_TIMEOUT_MS	50
 
-/*
- * Floors while the panel runs at 120 Hz (DISPLAY-PLAN.md D5.2): DPP0 then
- * reads 2.16 GB/s, and stock pairs 120 Hz with MIF 1352 MHz; DECON needs
- * 1440 * 3120 * 120 * 1.1 / 2 pixels per clock = 297 MHz, the 310 MHz
- * DISP level.
- */
-#define GS_DECON_MIF_FLOOR_HZ		1352000000UL
-#define GS_DECON_DISP_FLOOR_HZ		310000000UL
-
 enum gs_decon_stage {
 	GS_DECON_STAGE_READ,
 	GS_DECON_STAGE_MEASURE,
@@ -190,6 +182,24 @@ static bool fbdev;
 module_param(fbdev, bool, 0444);
 MODULE_PARM_DESC(fbdev,
 		 "Text console on the panel (replaces the boot splash with a console, default: off)");
+
+/*
+ * Floors while frames go out, at 60 and 120 Hz, in kHz (DISPLAY-PLAN.md
+ * D5.2). DPP0 reads 1.08 GB/s at 60 Hz and 2.16 GB/s at 120 Hz. 1352 MHz is
+ * the lowest MIF level measured clean with the panel running at 60 Hz;
+ * stock pairs 120 Hz with it too. DECON needs 1440 * 3120 * hz * 1.1 / 2
+ * pixels per clock: 148 MHz at 60 Hz (the 267 MHz DISP level) and 297 MHz
+ * at 120 Hz (the 310 MHz level).
+ */
+static unsigned int mif_floor_khz[2] = { 1352000, 1352000 };
+module_param_array(mif_floor_khz, uint, NULL, 0644);
+MODULE_PARM_DESC(mif_floor_khz,
+		 "MIF floor in kHz while frames go out at 60 (gs201 only),120 Hz (default 1352000,1352000)");
+
+static unsigned int disp_floor_khz[2] = { 267000, 310000 };
+module_param_array(disp_floor_khz, uint, NULL, 0644);
+MODULE_PARM_DESC(disp_floor_khz,
+		 "DISP floor in kHz while frames go out at 60 (gs201 only),120 Hz (default 267000,310000)");
 
 /*
  * The S6E3HC4 at 1440x3120, 60 and 120 Hz, as in Google's panel driver.
@@ -273,6 +283,8 @@ struct gs_decon_soc_data {
 	bool start_hw_trigger;
 	/* the bootloader leaves MIF and DISP above the 120 Hz floors */
 	bool floors_optional;
+	/* floors at 60 Hz too: MIF devfreq goes below what 60 Hz needs */
+	bool floors_60hz;
 	/* hold the boot framebuffer's aperture after evicting simpledrm */
 	bool hold_boot_fb;
 	/* a VT switch around system sleep only with the fbdev console */
@@ -285,6 +297,7 @@ static const struct gs_decon_soc_data gs201_decon_data = {
 	.image_size_reg = RDMA_IMG_SIZE,
 	.source_offset_reg = RDMA_SRC_OFFSET,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(SHD_REG_UP_REQ_ALL_WIN),
+	.floors_60hz = true,
 };
 
 /*
@@ -352,10 +365,8 @@ struct gs_decon {
 	u32 height;
 	u32 pitch;
 
-	/* optional ACPM DVFS domains, floors at 120 Hz */
+	/* optional ACPM DVFS domains, floors while frames go out */
 	struct clk *mif;
-	/* MIF before any 120 Hz floor, put back when the floor goes */
-	unsigned long mif_rest;
 	struct clk *disp;
 
 	/* the link and panel, for rate switching; NULL: 60 Hz only */
@@ -730,34 +741,24 @@ static void gs_decon_wait_frame_done(struct gs_decon *dc)
 /*
  * A floor, not a rate: others may vote higher. The clock core leaves a
  * clock that already runs at or above the floor alone, and dropping the
- * floor changes nothing either; the rate stays until someone sets another.
+ * floor changes nothing either; the rate stays until someone sets another,
+ * on MIF its devfreq driver.
  */
 static void gs_decon_set_floors(struct gs_decon *dc, unsigned int hz)
 {
-	bool high = hz > GS_DECON_BOOT_HZ;
+	unsigned int i = hz > GS_DECON_BOOT_HZ;
+	bool on = i || dc->soc->floors_60hz;
 	int ret;
 
-	ret = clk_set_min_rate(dc->mif, high ? GS_DECON_MIF_FLOOR_HZ : 0);
+	ret = clk_set_min_rate(dc->mif, on ? READ_ONCE(mif_floor_khz[i]) * 1000UL : 0);
 	if (ret)
 		dev_warn(dc->dev, "MIF floor for %u Hz: %d\n", hz, ret);
-	ret = clk_set_min_rate(dc->disp, high ? GS_DECON_DISP_FLOOR_HZ : 0);
+	ret = clk_set_min_rate(dc->disp, on ? READ_ONCE(disp_floor_khz[i]) * 1000UL : 0);
 	if (ret)
 		dev_warn(dc->dev, "DISP floor for %u Hz: %d\n", hz, ret);
 
-	/*
-	 * Nothing else votes on MIF yet, so without this it would stay at the
-	 * 120 Hz floor after every 120 Hz stint, screen off included.
-	 */
-	if (!high && dc->mif_rest && clk_get_rate(dc->mif) > dc->mif_rest) {
-		ret = clk_set_rate(dc->mif, dc->mif_rest);
-		if (ret)
-			dev_warn(dc->dev, "MIF back to %lu Hz: %d\n",
-				 dc->mif_rest, ret);
-	}
-
-	if (high)
-		dev_dbg(dc->dev, "MIF %lu Hz, DISP %lu Hz\n",
-			clk_get_rate(dc->mif), clk_get_rate(dc->disp));
+	dev_dbg(dc->dev, "%u Hz: MIF %lu Hz, DISP %lu Hz\n", hz,
+		clk_get_rate(dc->mif), clk_get_rate(dc->disp));
 }
 
 /*
@@ -1543,9 +1544,7 @@ static int gs_decon_get_dsim(struct gs_decon *dc)
 		dev_info(dc->dev, "120 Hz needs the mif clock, gs_dsim_cmd.allow_tx and the panel\n");
 	if (dc->hz > dc->max_hz)
 		dc->max_hz = dc->hz;
-	/* a kexec from a kernel that left 120 Hz */
-	if (dc->hz > GS_DECON_BOOT_HZ)
-		gs_decon_set_floors(dc, dc->hz);
+	gs_decon_set_floors(dc, dc->hz);
 
 	return 0;
 }
@@ -1637,10 +1636,8 @@ static int gs_decon_probe(struct platform_device *pdev)
 	dc->disp = devm_clk_get_optional(dev, "disp");
 	if (IS_ERR(dc->disp))
 		return dev_err_probe(dev, PTR_ERR(dc->disp), "disp clock\n");
-	if (dc->mif) {
-		dc->mif_rest = clk_get_rate(dc->mif);
-		dev_info(dev, "MIF at %lu Hz\n", dc->mif_rest);
-	}
+	if (dc->mif)
+		dev_info(dev, "MIF at %lu Hz\n", clk_get_rate(dc->mif));
 	if (dc->disp)
 		dev_info(dev, "DISP at %lu Hz\n", clk_get_rate(dc->disp));
 
