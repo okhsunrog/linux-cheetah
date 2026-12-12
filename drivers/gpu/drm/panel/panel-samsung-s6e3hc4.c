@@ -69,6 +69,12 @@ module_param(soft_sleep, bool, 0644);
 MODULE_PARM_DESC(soft_sleep,
 		 "Keep power and skip reset after the first native init (default: on)");
 
+/* Keep the original sequence available for paired wake measurements. */
+static bool single_off;
+module_param(single_off, bool, 0644);
+MODULE_PARM_DESC(single_off,
+		 "Skip a duplicate display-off sequence after successful backlight blanking");
+
 struct s6e3hc4 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -544,6 +550,21 @@ static void s6e3hc4_display_off(struct mipi_dsi_multi_context *ctx)
 	s6e3hc4_lock_lvl2(ctx);
 }
 
+/* Called with ctx->lock held. Only a completed transfer suppresses a retry. */
+static int s6e3hc4_blank_locked(struct s6e3hc4 *ctx, bool repeat)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	if (ctx->display_off && !repeat)
+		return 0;
+
+	s6e3hc4_display_off(&dsi_ctx);
+	if (!dsi_ctx.accum_err)
+		ctx->display_off = true;
+
+	return dsi_ctx.accum_err;
+}
+
 static int s6e3hc4_prepare(struct drm_panel *panel)
 {
 	struct s6e3hc4 *ctx = to_s6e3hc4(panel);
@@ -607,16 +628,12 @@ static int s6e3hc4_enable(struct drm_panel *panel)
 static int s6e3hc4_disable(struct drm_panel *panel)
 {
 	struct s6e3hc4 *ctx = to_s6e3hc4(panel);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	guard(mutex)(&ctx->lock);
 	s6e3hc4_end_boost(ctx);
 	s6e3hc4_lhbm_stop(ctx);
-	s6e3hc4_display_off(&dsi_ctx);
-	if (!dsi_ctx.accum_err)
-		ctx->display_off = true;
-
-	return dsi_ctx.accum_err;
+	/* drm_panel_disable() first calls backlight_disable(). */
+	return s6e3hc4_blank_locked(ctx, !READ_ONCE(single_off));
 }
 
 static int s6e3hc4_unprepare(struct drm_panel *panel)
@@ -907,14 +924,8 @@ static int s6e3hc4_bl_update_locked(struct backlight_device *bl)
 	if (backlight_is_blank(bl) || !brightness)
 		s6e3hc4_lhbm_stop(ctx);
 
-	if (backlight_is_blank(bl)) {
-		if (!ctx->display_off) {
-			s6e3hc4_display_off(&dsi_ctx);
-			if (!dsi_ctx.accum_err)
-				ctx->display_off = true;
-		}
-		return dsi_ctx.accum_err;
-	}
+	if (backlight_is_blank(bl))
+		return s6e3hc4_blank_locked(ctx, false);
 
 	if (ctx->display_off) {
 		s6e3hc4_display_on(&dsi_ctx);
