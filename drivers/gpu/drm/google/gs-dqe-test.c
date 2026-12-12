@@ -61,7 +61,22 @@ static void gs_dqe_depth_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, GS_DMA_BGRA1010102, 16);
 }
 
+static void gs_cgc_test(struct kunit *test)
+{
+	struct drm_color_lut *lut;
+	unsigned int i = GS_CGC_POINTS - 1;
+
+	lut = kunit_kcalloc(test, GS_CGC_POINTS, sizeof(*lut), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lut);
+	lut[i].blue = 65535;
+	KUNIT_EXPECT_EQ(test, i, 4912U);
+	KUNIT_EXPECT_EQ(test, gs_dqe_pack(lut, GS_CGC_POINTS, i, 2), 4096U);
+	KUNIT_EXPECT_EQ(test, gs_dqe_pack(lut, GS_CGC_POINTS, i, 1), 0U);
+	KUNIT_EXPECT_EQ(test, GS_CGC_SHADOW | GS_DQE_SHADOW, 0x50000000UL);
+}
+
 static struct kunit_case gs_dqe_tests[] = {
+	KUNIT_CASE(gs_cgc_test),
 	KUNIT_CASE(gs_dqe_scale_test),
 	KUNIT_CASE(gs_dqe_pair_test),
 	KUNIT_CASE(gs_dqe_check_test),
