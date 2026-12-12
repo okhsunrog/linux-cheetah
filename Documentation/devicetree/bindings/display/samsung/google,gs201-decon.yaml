@@ -30,14 +30,20 @@ properties:
           - const: google,gs201-decon
 
   reg:
+    minItems: 2
     items:
       - description: DECON main registers
       - description: DPP0 read DMA registers
+      - description: DQE0 color pipeline registers
+      - description: DPP0 processing registers
 
   reg-names:
+    minItems: 2
     items:
       - const: main
       - const: dma
+      - const: dqe
+      - const: dpp
 
   interrupts:
     items:
@@ -79,6 +85,28 @@ properties:
     description:
       Output to the DSIM, which switches the panel's refresh rate.
 
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: google,gs201-decon
+    then:
+      properties:
+        reg:
+          oneOf:
+            - maxItems: 2
+            - minItems: 4
+        reg-names:
+          oneOf:
+            - maxItems: 2
+            - minItems: 4
+    else:
+      properties:
+        reg:
+          maxItems: 2
+        reg-names:
+          maxItems: 2
+
 required:
   - compatible
   - reg
@@ -94,8 +122,9 @@ examples:
 
     display-controller@1c240000 {
         compatible = "google,gs201-decon";
-        reg = <0x1c240000 0x6000>, <0x1c0b0000 0x1000>;
-        reg-names = "main", "dma";
+        reg = <0x1c240000 0x6000>, <0x1c0b0000 0x1000>,
+              <0x1c2a0000 0xf000>, <0x1c0d0000 0x1000>;
+        reg-names = "main", "dma", "dqe", "dpp";
         interrupts = <GIC_SPI 241 IRQ_TYPE_LEVEL_HIGH>,
                      <GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>,
                      <GIC_SPI 239 IRQ_TYPE_LEVEL_HIGH>;
