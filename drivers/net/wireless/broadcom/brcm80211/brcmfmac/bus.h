@@ -89,6 +89,11 @@ struct brcmf_bus_dcmd {
  * @remove: initiate unbind of the device.
  * @d2h_mb_data: mailbox data the device sent as a control message
  *	(optional).
+ * @ds_hold: the host is about to post work: keep the device out of deep
+ *	sleep, and wake it first if it is asleep. @can_wait is false where
+ *	the device's messages are processed or sleeping is not allowed
+ *	(optional).
+ * @ds_release: the work of a @ds_hold is posted (optional).
  *
  * This structure provides an abstract interface towards the
  * bus specific driver. For control messages to common driver
@@ -111,6 +116,8 @@ struct brcmf_bus_ops {
 	int (*reset)(struct device *dev);
 	void (*remove)(struct device *dev);
 	void (*d2h_mb_data)(struct device *dev, u32 data);
+	void (*ds_hold)(struct device *dev, bool can_wait);
+	void (*ds_release)(struct device *dev);
 };
 
 
@@ -292,6 +299,18 @@ static inline void brcmf_bus_d2h_mb_data(struct brcmf_bus *bus, u32 data)
 {
 	if (bus->ops->d2h_mb_data)
 		bus->ops->d2h_mb_data(bus->dev, data);
+}
+
+static inline void brcmf_bus_ds_hold(struct brcmf_bus *bus, bool can_wait)
+{
+	if (bus->ops->ds_hold)
+		bus->ops->ds_hold(bus->dev, can_wait);
+}
+
+static inline void brcmf_bus_ds_release(struct brcmf_bus *bus)
+{
+	if (bus->ops->ds_release)
+		bus->ops->ds_release(bus->dev);
 }
 
 static inline void brcmf_bus_remove(struct brcmf_bus *bus)

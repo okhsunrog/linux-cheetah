@@ -505,11 +505,13 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 	int err;
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_bus_ds_hold(drvr->bus_if, true);
 	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 	if (!ret_ptr) {
 		bphy_err(drvr, "Failed to reserve space in commonring\n");
 		brcmf_commonring_unlock(commonring);
+		brcmf_bus_ds_release(drvr->bus_if);
 		return -ENOMEM;
 	}
 
@@ -538,6 +540,7 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
 
 	err = brcmf_commonring_write_complete(commonring);
 	brcmf_commonring_unlock(commonring);
+	brcmf_bus_ds_release(drvr->bus_if);
 
 	return err;
 }
@@ -700,11 +703,13 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_bus_ds_hold(drvr->bus_if, true);
 	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 	if (!ret_ptr) {
 		bphy_err(drvr, "Failed to reserve space in commonring\n");
 		brcmf_commonring_unlock(commonring);
+		brcmf_bus_ds_release(drvr->bus_if);
 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
 		return BRCMF_FLOWRING_INVALID_ID;
 	}
@@ -732,6 +737,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
 
 	err = brcmf_commonring_write_complete(commonring);
 	brcmf_commonring_unlock(commonring);
+	brcmf_bus_ds_release(drvr->bus_if);
 	if (err) {
 		bphy_err(drvr, "Failed to write commonring\n");
 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
@@ -863,6 +869,7 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 	if (!brcmf_commonring_write_available(commonring))
 		return;
 
+	brcmf_bus_ds_hold(drvr->bus_if, true);
 	brcmf_commonring_lock(commonring);
 
 	count = BRCMF_MSGBUF_TX_FLUSH_CNT2 - BRCMF_MSGBUF_TX_FLUSH_CNT1;
@@ -941,6 +948,7 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 	if (count)
 		brcmf_commonring_write_complete(commonring);
 	brcmf_commonring_unlock(commonring);
+	brcmf_bus_ds_release(drvr->bus_if);
 }
 
 
@@ -1174,7 +1182,11 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
 	u32 retcount;
 
 	fillbufs = msgbuf->max_rxbufpost - msgbuf->rxbufpost;
+	if (!fillbufs)
+		return;
 
+	/* Mostly from D2H processing, which can't wait for the device */
+	brcmf_bus_ds_hold(msgbuf->drvr->bus_if, false);
 	while (fillbufs) {
 		retcount = brcmf_msgbuf_rxbuf_data_post(msgbuf, fillbufs);
 		if (!retcount)
@@ -1182,6 +1194,7 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
 		msgbuf->rxbufpost += retcount;
 		fillbufs -= retcount;
 	}
+	brcmf_bus_ds_release(msgbuf->drvr->bus_if);
 }
 
 
@@ -1212,6 +1225,7 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 	u32 i;
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_bus_ds_hold(drvr->bus_if, false);
 	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write_multiple(commonring,
 							      count,
@@ -1219,6 +1233,7 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 	if (!ret_ptr) {
 		bphy_err(drvr, "Failed to reserve space in commonring\n");
 		brcmf_commonring_unlock(commonring);
+		brcmf_bus_ds_release(drvr->bus_if);
 		return 0;
 	}
 
@@ -1266,6 +1281,7 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 		brcmf_commonring_write_complete(commonring);
 
 	brcmf_commonring_unlock(commonring);
+	brcmf_bus_ds_release(drvr->bus_if);
 
 	return i;
 }
@@ -1722,11 +1738,13 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 	}
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	brcmf_bus_ds_hold(drvr->bus_if, true);
 	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
 	if (!ret_ptr) {
 		bphy_err(drvr, "FW unaware, flowring will be removed !!\n");
 		brcmf_commonring_unlock(commonring);
+		brcmf_bus_ds_release(drvr->bus_if);
 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
 		return;
 	}
@@ -1751,6 +1769,7 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 
 	err = brcmf_commonring_write_complete(commonring);
 	brcmf_commonring_unlock(commonring);
+	brcmf_bus_ds_release(drvr->bus_if);
 	if (err) {
 		bphy_err(drvr, "Failed to submit RING_DELETE, flowring will be removed\n");
 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
