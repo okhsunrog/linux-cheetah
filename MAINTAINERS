@@ -11446,7 +11446,7 @@ F:	Documentation/devicetree/bindings/usb/google,lga-dwc3.yaml
 F:	arch/arm64/boot/dts/exynos/google/
 F:	arch/arm64/boot/dts/google/
 F:	drivers/clk/samsung/clk-gs101.c
-F:	drivers/clk/samsung/clk-gs201.c
+F:	drivers/clk/samsung/clk-gs201*.[ch]
 F:	drivers/clk/samsung/clk-zuma.c
 F:	drivers/clk/samsung/clk-zumapro.c
 F:	drivers/devfreq/gs201-mif-devfreq.c
