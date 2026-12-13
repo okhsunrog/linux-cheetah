@@ -11174,6 +11174,7 @@ L:	linux-samsung-soc@vger.kernel.org
 S:	Maintained
 P:	Documentation/process/maintainer-soc-clean-dts.rst
 C:	irc://irc.oftc.net/pixel6-kernel-dev
+F:	Documentation/arch/arm/google/gs201-sleep.rst
 F:	Documentation/devicetree/bindings/clock/google,gs101-clock.yaml
 F:	Documentation/devicetree/bindings/clock/google,gs201-clock.yaml
 F:	Documentation/devicetree/bindings/clock/google,zuma-clock.yaml
