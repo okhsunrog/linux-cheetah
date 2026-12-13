@@ -136,16 +136,14 @@
 		mode-bootloader = <0x800000fc>;
 	};
 
-	/*
-	 * UFS VCC. Google drives it from GPIO gpp0-1 (boot-on); there is no
-	 * gs201 GPIO driver yet, so describe it as always on, as the
-	 * bootloader leaves it.
-	 */
+	/* Keep VCC up through probe. UFS controls it around link-off. */
 	ufs_0_fixed_vcc_reg: regulator-ufs-vcc {
 		compatible = "regulator-fixed";
 		regulator-name = "ufs-vcc";
-		regulator-always-on;
+		gpio = <&gpp0 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 		regulator-boot-on;
+		startup-delay-us = <10000>;
 	};
 
 	/*
@@ -584,7 +582,13 @@
 	status = "okay";
 };
 
+&pinctrl_hsi2ufs {
+	status = "okay";
+};
+
 &ufs_0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&ufs_ctrl>;
 	vcc-supply = <&ufs_0_fixed_vcc_reg>;
 	status = "okay";
 };

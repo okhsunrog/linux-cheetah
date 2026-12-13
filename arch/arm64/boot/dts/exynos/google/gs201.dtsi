@@ -24,6 +24,7 @@
 		pinctrl5 = &pinctrl_peric1;
 		pinctrl6 = &pinctrl_hsi1;
 		pinctrl7 = &pinctrl_hsi2;
+		pinctrl8 = &pinctrl_hsi2ufs;
 	};
 
 	/* Required by the Pixel bootloader (ABL). */
@@ -1632,6 +1633,15 @@
 			status = "disabled";
 		};
 
+		pinctrl_hsi2ufs: pinctrl@14460000 {
+			compatible = "google,gs201-pinctrl";
+			reg = <0x14460000 0x1000>;
+			clocks = <&cmu_hsi2 CLK_GOUT_HSI2_GPIO_HSI2UFS_PCLK>;
+			clock-names = "pclk";
+			interrupts = <GIC_SPI 422 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
 		/*
 		 * PCIe GEN4A_1 in HSI2, the Wi-Fi controller on Pixel 7. Google's
 		 * tree calls it pcie_1 (ch-num 1); the modem's GEN4A_0 in HSI1 is
@@ -1713,11 +1723,6 @@
 			status = "disabled";
 		};
 
-		/*
-		 * No gs201 pinctrl driver yet: the UFS reset (gph3-1) and
-		 * reference clock output (gph3-0) pins on the HSI2UFS pin
-		 * controller are left in their UFS function by the bootloader.
-		 */
 		ufs_0: ufs@14700000 {
 			compatible = "google,gs201-ufs";
 			reg = <0x14700000 0x200>,
