@@ -34,6 +34,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
@@ -149,10 +150,14 @@ static struct aoc_module_parameters aoc_module_params = {
 	.aoc_panic_on_req_timeout = &aoc_panic_on_req_timeout,
 };
 
+static int aoc_core_prepare(struct device *dev);
+static void aoc_core_complete(struct device *dev);
 static int aoc_core_suspend(struct device *dev);
 static int aoc_core_resume(struct device *dev);
 
-const static struct dev_pm_ops aoc_core_pm_ops = {
+static const struct dev_pm_ops aoc_core_pm_ops = {
+	.prepare = aoc_core_prepare,
+	.complete = aoc_core_complete,
 	.suspend = aoc_core_suspend,
 	.resume = aoc_core_resume,
 };
@@ -2421,6 +2426,57 @@ static int find_gsa_device(struct aoc_prvdata *prvdata)
 static void release_sysmmu(void *mmu)
 {
 	aoc_sysmmu_put(mmu);
+}
+
+/*
+ * On Cheetah, once the sensor registry is loaded, releasing DRAM during
+ * SYS_SLEEP can also trigger a BLK_AOC power-down. The APM then times out
+ * waiting for AOC_IN[6] and resets the SoC. Request BLK_AOC through the
+ * normal request/acknowledge interface. This is separate from the MIF
+ * request, so DRAM can still enter self-refresh.
+ *
+ * Pair prepare with complete so this also unwinds on a later PM failure.
+ * The service removal path waits for aoc_process_active to reach zero.
+ */
+static int aoc_core_prepare(struct device *dev)
+{
+	struct aoc_prvdata *p = dev_get_drvdata(dev);
+	int ret = -EBUSY;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !of_machine_is_compatible("google,gs201-cheetah"))
+		return 0;
+	if (!p->aoc_req_virt || p->aoc_req_size < 0x44)
+		return -ENODEV;
+
+	atomic_inc(&p->aoc_process_active);
+	if (READ_ONCE(aoc_state) != AOC_STATE_ONLINE || p->suspend_vote ||
+	    readl(p->aoc_req_virt))
+		goto out;
+
+	request_aoc_on(p, true);
+	ret = wait_for_aoc_status(p, true);
+	if (ret)
+		request_aoc_on(p, false);
+	else
+		p->suspend_vote = true;
+out:
+	atomic_dec(&p->aoc_process_active);
+	return ret;
+}
+
+static void aoc_core_complete(struct device *dev)
+{
+	struct aoc_prvdata *p = dev_get_drvdata(dev);
+
+	if (!p->suspend_vote)
+		return;
+
+	atomic_inc(&p->aoc_process_active);
+	if (READ_ONCE(aoc_state) == AOC_STATE_ONLINE)
+		request_aoc_on(p, false);
+	p->suspend_vote = false;
+	atomic_dec(&p->aoc_process_active);
 }
 
 static int aoc_core_suspend(struct device *dev)
