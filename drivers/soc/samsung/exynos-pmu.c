@@ -542,6 +542,42 @@ static void destroy_cpuhp_and_cpuidle(void)
 		cpuhp_remove_state(pmu_context->cpuhp_online_state);
 }
 
+/*
+ * The second wake latch moves on GS201. Leave GS101 and its reserved
+ * holes intact, and keep the register walk suppressed even for status
+ * words: arbitrary bulk reads can terminate the system on GS201.
+ */
+static int gs201_pmu_access_init(struct device *dev, struct regmap_config *cfg)
+{
+	struct regmap_access_table *rd, *wr;
+	struct regmap_range *ranges;
+	unsigned int i;
+
+	rd = devm_kmemdup(dev, cfg->rd_table, sizeof(*rd), GFP_KERNEL);
+	wr = devm_kmemdup(dev, cfg->wr_table, sizeof(*wr), GFP_KERNEL);
+	if (!rd || !wr)
+		return -ENOMEM;
+	if (rd->yes_ranges != wr->yes_ranges || rd->n_yes_ranges != wr->n_yes_ranges)
+		return -EINVAL;
+	ranges = devm_kmemdup(dev, rd->yes_ranges, rd->n_yes_ranges * sizeof(*ranges),
+			      GFP_KERNEL);
+	if (!ranges)
+		return -ENOMEM;
+
+	for (i = 0; i < rd->n_yes_ranges; i++) {
+		if (ranges[i].range_max == GS101_WAKEUP2_STAT)
+			ranges[i].range_max = GS101_WAKEUP_STAT;
+		if (ranges[i].range_max == GS101_WAKEUP2_INT_DIR)
+			ranges[i].range_max = GS201_WAKEUP2_STAT;
+	}
+	rd->yes_ranges = ranges;
+	wr->yes_ranges = ranges;
+	cfg->rd_table = rd;
+	cfg->wr_table = wr;
+	cfg->precious_table = rd;
+	return 0;
+}
+
 static int exynos_pmu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -574,14 +610,11 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 		pmu_regmcfg.wr_table = pmu_context->pmu_data->wr_table;
 		pmu_regmcfg.rd_table = pmu_context->pmu_data->rd_table;
 
-		/*
-		 * GS201 shares the GS101 access table. Individual drivers can
-		 * use known live registers, but a debugfs register walk can
-		 * hit an inaccessible offset and terminate the whole system.
-		 * Keep explicit regmap access and suppress speculative reads.
-		 */
-		if (of_device_is_compatible(dev->of_node, "google,gs201-pmu"))
-			pmu_regmcfg.precious_table = pmu_regmcfg.rd_table;
+		if (of_device_is_compatible(dev->of_node, "google,gs201-pmu")) {
+			ret = gs201_pmu_access_init(dev, &pmu_regmcfg);
+			if (ret)
+				return ret;
+		}
 
 		/* Need physical address for SMC call */
 		regmap = devm_regmap_init(dev, NULL,
