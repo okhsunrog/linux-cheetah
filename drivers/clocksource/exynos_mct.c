@@ -20,6 +20,7 @@
 #include <linux/of_address.h>
 #include <linux/clocksource.h>
 #include <linux/sched_clock.h>
+#include <linux/suspend.h>
 
 #define EXYNOS4_MCTREG(x)		(x)
 #define EXYNOS4_MCT_G_CNT_L		EXYNOS4_MCTREG(0x100)
@@ -77,6 +78,7 @@ enum {
 static void __iomem *reg_base;
 static unsigned long clk_rate;
 static unsigned int mct_int_type;
+static bool gs201_mct;
 static int mct_irqs[MCT_NR_IRQS];
 
 struct mct_clock_event_device {
@@ -452,6 +454,34 @@ static irqreturn_t exynos4_mct_tick_isr(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/*
+ * The GS201 local comparator is a per-CPU wakeup device in C2. The
+ * regular tick shutdown targets the architected timer, leaving the
+ * local MCT interrupt enabled. MISC loses its context in SYS_SLEEP.
+ */
+static void gs201_tick_suspend(struct clock_event_device *evt)
+{
+	struct mct_clock_event_device *mevt;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return;
+	mevt = container_of(evt, struct mct_clock_event_device, evt);
+	exynos4_mct_write(0, mevt->base + MCT_L_INT_ENB_OFFSET);
+	exynos4_mct_tick_stop(mevt);
+	exynos4_mct_tick_clear(mevt);
+}
+
+static void gs201_tick_resume(struct clock_event_device *evt)
+{
+	struct mct_clock_event_device *mevt;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return;
+	mevt = container_of(evt, struct mct_clock_event_device, evt);
+	/* set_next_event() re-enables the interrupt when a new event is due. */
+	exynos4_mct_write(TICK_BASE_CNT, mevt->base + MCT_L_TCNTB_OFFSET);
+}
+
 static int exynos4_mct_starting_cpu(unsigned int cpu)
 {
 	struct mct_clock_event_device *mevt =
@@ -468,6 +498,10 @@ static int exynos4_mct_starting_cpu(unsigned int cpu)
 	evt->set_state_oneshot = set_state_shutdown;
 	evt->set_state_oneshot_stopped = set_state_shutdown;
 	evt->tick_resume = set_state_shutdown;
+	if (gs201_mct) {
+		evt->suspend = gs201_tick_suspend;
+		evt->resume = gs201_tick_resume;
+	}
 	evt->features = CLOCK_EVT_FEAT_PERIODIC | CLOCK_EVT_FEAT_ONESHOT |
 			CLOCK_EVT_FEAT_PERCPU;
 	evt->rating = MCT_CLKEVENTS_RATING;
@@ -495,6 +529,10 @@ static int exynos4_mct_dying_cpu(unsigned int cpu)
 	struct mct_clock_event_device *mevt =
 		per_cpu_ptr(&percpu_mct_tick, cpu);
 	struct clock_event_device *evt = &mevt->evt;
+
+	/* Secondary devices leave the clockevents list during hotplug. */
+	if (gs201_mct)
+		gs201_tick_suspend(evt);
 
 	if (mct_int_type == MCT_INT_SPI) {
 		if (evt->irq != -1)
@@ -664,6 +702,7 @@ static int __init mct_init_dt(struct device_node *np, unsigned int int_type)
 			local_idx[i] = i;
 	}
 
+	gs201_mct = of_device_is_compatible(np, "google,gs201-mct");
 	ret = exynos4_timer_resources(np);
 	if (ret)
 		return ret;
