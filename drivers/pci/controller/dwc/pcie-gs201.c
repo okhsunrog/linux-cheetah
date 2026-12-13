@@ -41,6 +41,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/suspend.h>
 
 #include "pcie-designware.h"
 
@@ -50,6 +51,7 @@
 #define GS201_ELBI_IRQ0_INTB		BIT(16)
 #define GS201_ELBI_IRQ0_INTC		BIT(18)
 #define GS201_ELBI_IRQ0_INTD		BIT(20)
+#define GS201_ELBI_IRQ0_PM_TO_ACK	BIT(29)
 #define GS201_ELBI_IRQ1			0x004
 #define GS201_ELBI_IRQ1_LINK_DOWN	BIT(10)
 #define GS201_ELBI_IRQ2			0x008
@@ -58,8 +60,10 @@
 #define GS201_ELBI_IRQ1_EN		0x014
 #define GS201_ELBI_IRQ2_EN		0x018
 #define GS201_ELBI_LTSSM_EN		0x054
+#define GS201_ELBI_APP_REQ_EXIT_L1	0x06c
 #define GS201_ELBI_DEVICE_TYPE		0x080
 #define GS201_ELBI_DEVICE_TYPE_RC	0x4
+#define GS201_ELBI_XMIT_PME_TURNOFF	0x118
 #define GS201_ELBI_LTSSM_STATE		0x2c8
 #define GS201_ELBI_LTSSM_STATE_MASK	GENMASK(5, 0)
 #define GS201_ELBI_PM_DSTATE		0x2e8
@@ -243,6 +247,8 @@ struct gs201_pcie {
 	bool phy_inited;
 	bool phy_on;
 	bool l1ss_reported;
+	bool sleep_link_off;
+	u32 sleep_irq0;
 	int irq;
 	struct irq_domain *intx_domain;
 	raw_spinlock_t lock;
@@ -846,7 +852,7 @@ static void gs201_pcie_pwr_reset_before_phy_off(struct gs201_pcie *gp)
 {
 	u32 val;
 
-	if (!gp->data->pwr_reset_before_phy_off || !gp->phy_on)
+	if (!gp->phy_on)
 		return;
 
 	gs201_trace(gp, "LTSSM off, soft power reset pulse (ELBI 0x054, 0x3a4 bit 1)");
@@ -862,7 +868,8 @@ static void gs201_pcie_pwr_reset_before_phy_off(struct gs201_pcie *gp)
 /* Undo what the stages did, in reverse; the PHY stays out of isolation */
 static void gs201_pcie_bringdown(struct gs201_pcie *gp)
 {
-	gs201_pcie_pwr_reset_before_phy_off(gp);
+	if (gp->data->pwr_reset_before_phy_off)
+		gs201_pcie_pwr_reset_before_phy_off(gp);
 	gs201_pcie_phy_off(gp);
 	if (gp->phy_inited) {
 		gs201_trace(gp, "phy_exit");
@@ -1137,8 +1144,11 @@ static void gs201_pcie_intx_mask(struct irq_data *d)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&gp->lock, flags);
-	gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN,
-		       GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d)), 0);
+	if (gp->sleep_link_off)
+		gp->sleep_irq0 &= ~GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d));
+	else
+		gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN,
+			       GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d)), 0);
 	raw_spin_unlock_irqrestore(&gp->lock, flags);
 }
 
@@ -1148,8 +1158,11 @@ static void gs201_pcie_intx_unmask(struct irq_data *d)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&gp->lock, flags);
-	gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN, 0,
-		       GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d)));
+	if (gp->sleep_link_off)
+		gp->sleep_irq0 |= GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d));
+	else
+		gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN, 0,
+			       GS201_ELBI_IRQ0_INTX_BIT(irqd_to_hwirq(d)));
 	raw_spin_unlock_irqrestore(&gp->lock, flags);
 }
 
@@ -1473,6 +1486,162 @@ static const struct gs201_pcie_soc_data gs101_pcie_data = {
 static const struct gs201_pcie_soc_data gs201_pcie_data = {
 };
 
+/*
+ * The BCM4389 reports D3 completion through its control ring before the
+ * PCI core saves config space. Keep WL_REG_ON asserted for the embedded
+ * firmware. On Cheetah, the PCIe link will lose its HSI2 context even
+ * though the chip stays powered.
+ */
+static int gs201_pcie_check_d3(struct gs201_pcie *gp)
+{
+	struct pci_bus *bus = gp->pci.pp.bridge->bus;
+	struct pci_dev *root, *ep;
+	int ret = -ENODEV;
+
+	root = pci_get_slot(bus, PCI_DEVFN(0, 0));
+	if (!root)
+		return -ENODEV;
+	if (!root->subordinate)
+		goto put_root;
+	ep = pci_get_slot(root->subordinate, PCI_DEVFN(0, 0));
+	if (!ep)
+		goto put_root;
+
+	if (ep->vendor != PCI_VENDOR_ID_BROADCOM || ep->device != 0x4441 ||
+	    !ep->driver || strcmp(ep->driver->name, "brcmfmac"))
+		goto put_ep;
+	if (device_may_wakeup(&ep->dev) || device_may_wakeup(&root->dev) ||
+	    !ep->state_saved || !root->state_saved ||
+	    ep->current_state != PCI_D3hot || root->current_state != PCI_D3hot)
+		ret = -EBUSY;
+	else
+		ret = 0;
+put_ep:
+	pci_dev_put(ep);
+put_root:
+	pci_dev_put(root);
+	return ret;
+}
+
+/* exynos_pcie_rc_send_pme_turn_off() on GS201. Leave L1.2 before PERST#. */
+static int gs201_pcie_enter_l2(struct gs201_pcie *gp)
+{
+	u32 mode, req, val;
+	int ret;
+
+	if (!gs201_pcie_link_up(&gp->pci))
+		return -ENOLINK;
+	mode = gs201_elbi_readl(gp, GS201_ELBI_REQ_EXIT_L1_MODE);
+	req = gs201_elbi_readl(gp, GS201_ELBI_APP_REQ_EXIT_L1);
+	gs201_elbi_writel(gp, GS201_ELBI_IRQ0, GS201_ELBI_IRQ0_PM_TO_ACK);
+	gs201_elbi_writel(gp, GS201_ELBI_APP_REQ_EXIT_L1, 1);
+	gs201_elbi_rmw(gp, GS201_ELBI_REQ_EXIT_L1_MODE,
+		       GS201_ELBI_APP_REQ_EXIT_L1_MODE, GS201_ELBI_L1_REQ_NAK_MASTER);
+	gs201_elbi_writel(gp, GS201_ELBI_XMIT_PME_TURNOFF, 1);
+	ret = readl_poll_timeout(gp->elbi + GS201_ELBI_IRQ0, val,
+				 val & GS201_ELBI_IRQ0_PM_TO_ACK, 10, 20000);
+	gs201_elbi_writel(gp, GS201_ELBI_XMIT_PME_TURNOFF, 0);
+	if (ret)
+		dev_warn(gp->pci.dev, "PME_Turn_Off not acknowledged\n");
+	ret = readl_poll_timeout(gp->elbi + GS201_ELBI_LTSSM_STATE, val,
+				 FIELD_GET(GS201_ELBI_LTSSM_STATE_MASK, val) ==
+				 DW_PCIE_LTSSM_L2_IDLE, 10, 20000);
+	if (ret) {
+		gs201_elbi_writel(gp, GS201_ELBI_REQ_EXIT_L1_MODE, mode);
+		gs201_elbi_writel(gp, GS201_ELBI_APP_REQ_EXIT_L1, req);
+		dev_err(gp->pci.dev, "Wi-Fi link did not enter L2, LTSSM %#x\n", val);
+	}
+	return ret;
+}
+
+static int gs201_pcie_resume_noirq(struct device *dev)
+{
+	struct gs201_pcie *gp = dev_get_drvdata(dev);
+	struct dw_pcie *pci = &gp->pci;
+	unsigned long flags;
+	int ret;
+
+	if (!gp->sleep_link_off)
+		return 0;
+
+	/* The PHY supplier releases isolation before the first ELBI access. */
+	ret = gs201_pcie_stage_wake(gp);
+	if (ret)
+		return ret;
+	if (!gp->phy_on) {
+		ret = gs201_pcie_stage_phy(gp);
+		if (ret)
+			return ret;
+	}
+	gs201_pcie_stage_ctrl(gp, true);
+	ret = dw_pcie_setup_rc(&pci->pp);
+	if (!ret)
+		ret = gs201_pcie_start_link(pci);
+	if (!ret)
+		ret = dw_pcie_wait_for_link(pci);
+	if (ret)
+		return ret;
+
+	raw_spin_lock_irqsave(&gp->lock, flags);
+	gs201_elbi_writel(gp, GS201_ELBI_IRQ0_EN, gp->sleep_irq0);
+	gp->sleep_link_off = false;
+	raw_spin_unlock_irqrestore(&gp->lock, flags);
+	enable_irq(gp->irq);
+	dev_dbg(dev, "Wi-Fi link restored before PCI config restore\n");
+	return 0;
+}
+
+static int gs201_pcie_suspend_noirq(struct device *dev)
+{
+	struct gs201_pcie *gp = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    gp->data != &gs201_pcie_data || gp->elbi_phys != 0x14520000 ||
+	    !of_machine_is_compatible("google,gs201-cheetah"))
+		return 0;
+	if (trace || !gp->pci.pp.bridge || !gp->phy_inited || !gp->phy_on ||
+	    gp->sleep_link_off)
+		return -EBUSY;
+	ret = gs201_pcie_check_d3(gp);
+	if (ret)
+		return ret;
+
+	/* The chained handler clears IRQ0, including the PME acknowledgment. */
+	disable_irq(gp->irq);
+	ret = gs201_pcie_enter_l2(gp);
+	if (ret) {
+		enable_irq(gp->irq);
+		return ret;
+	}
+	udelay(1);
+	raw_spin_lock_irqsave(&gp->lock, flags);
+	gp->sleep_irq0 = gs201_elbi_readl(gp, GS201_ELBI_IRQ0_EN);
+	gs201_pcie_disable_irqs(gp);
+	gp->sleep_link_off = true;
+	raw_spin_unlock_irqrestore(&gp->lock, flags);
+
+	ret = gpiod_set_value_cansleep(gp->perst, 1);
+	if (ret)
+		goto unwind;
+	gs201_pcie_pwr_reset_before_phy_off(gp);
+	gs201_pcie_phy_off(gp);
+	ret = phy_exit(gp->phy);
+	if (ret)
+		goto unwind;
+	gp->phy_inited = false;
+	dev_dbg(dev, "Wi-Fi link in L2, PHY released for isolation\n");
+	return 0;
+
+unwind:
+	return gs201_pcie_resume_noirq(dev) ?: ret;
+}
+
+static const struct dev_pm_ops gs201_pcie_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(gs201_pcie_suspend_noirq, gs201_pcie_resume_noirq)
+};
+
 static const struct gs201_pcie_soc_data zuma_pcie_data = {
 	.ctrl_reset_before_phy = true,
 };
@@ -1497,6 +1666,7 @@ static struct platform_driver gs201_pcie_driver = {
 	.driver = {
 		.name		= "gs201-pcie",
 		.of_match_table	= gs201_pcie_of_match,
+		.pm		= pm_sleep_ptr(&gs201_pcie_pm_ops),
 	},
 };
 module_platform_driver(gs201_pcie_driver);

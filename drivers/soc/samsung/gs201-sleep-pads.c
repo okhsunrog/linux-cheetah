@@ -78,6 +78,16 @@ int gs201_pads_check(struct gs201_sleep *s)
 			s->vcc_off = FIELD_GET(GENMASK(7, 4), state.func) == 1 &&
 				     !(state.data & BIT(1));
 		}
+		if (i == HSI2 && (state.data & BIT(4))) {
+			/* Keep BCM4389 powered but in reset until PCIe is restored. */
+			if (FIELD_GET(GENMASK(19, 16), state.func) != 1 ||
+			    FIELD_GET(GENMASK(3, 0), state.func) != 1 ||
+			    (state.data & BIT(0)) ||
+			    FIELD_GET(GENMASK(9, 8), state.con_pdn) != 3 ||
+			    FIELD_GET(GENMASK(1, 0), state.con_pdn) != 3)
+				return -EBUSY;
+			s->wifi_retained = true;
+		}
 		if (i == HSI2_UFS) {
 			/* gph3-0/1 carry REFCLK and RST_N. Both retain their mux. */
 			s->ufs_mux = state.func & 0xff;
