@@ -90,7 +90,7 @@ config GS201_SLEEP
 	tristate "Google Tensor G2 Cheetah platform sleep diagnostics"
 	depends on ARCH_EXYNOS && ARM64 && EXYNOS_PMU
 	depends on EXYNOS_ACPM_PROTOCOL && SUSPEND && DEBUG_FS
-	depends on PINCTRL_EXYNOS_ARM64
+	depends on PINCTRL_EXYNOS_ARM64 && RTC_CLASS && CPU_PM
 	help
 	  Provide one-shot suspend diagnostics for the Pixel 7 Pro. Only
 	  explicit privileged requests can exercise a power transition.

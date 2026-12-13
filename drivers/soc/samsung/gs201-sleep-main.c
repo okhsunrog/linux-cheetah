@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
+#include <linux/rtc.h>
 #include <linux/seq_file.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/suspend.h>
@@ -35,6 +36,7 @@ enum gs201_action {
 	CHECK_RAILS,
 	TEST_RAILS,
 	REHEARSE,
+	SLEEP_ONCE,
 };
 
 static struct gs201_sleep soc;
@@ -43,11 +45,17 @@ static DEFINE_MUTEX(request_lock);
 static struct task_struct *owner;
 static bool armed;
 static bool faulted;
+static bool rehearsed;
+static bool allow_platform_sleep;
+module_param(allow_platform_sleep, bool, 0400);
+MODULE_PARM_DESC(allow_platform_sleep, "Permit a single explicit Cheetah sleep after rehearsal");
 static struct {
 	enum gs201_action action;
 	int rc;
 	u32 reached;
 	bool gpu_down;
+	bool eh_down;
+	bool aoc_checked;
 	int undo;
 	int rail_rc;
 	bool last_cpu;
@@ -78,9 +86,14 @@ static struct notifier_block cpu_pm_nb = {
 	.priority = INT_MIN,
 };
 
-static void gpu_resume(struct gs201_sleep *s)
+static void domains_resume(struct gs201_sleep *s)
 {
-	int ret = gs201_gpu_up(s);
+	int ret;
+
+	ret = gs201_eh_up(s);
+	if (ret)
+		last.undo = ret;
+	ret = gs201_gpu_up(s);
 
 	/* Never allow the GPU driver to DMA with missing isolation context. */
 	if (ret)
@@ -126,7 +139,10 @@ static void gs201_syscore_resume(void *data)
 		if (ret)
 			panic("gs201-sleep: unable to restore clocks or pads (%d)", ret);
 	}
-	gpu_resume(s);
+	ret = gs201_bus_finish(s);
+	if (ret)
+		last.undo = ret;
+	domains_resume(s);
 	last.resumed = true;
 	gs201_mark(s, 0x730);
 }
@@ -170,6 +186,13 @@ static int gs201_syscore_suspend(void *data)
 		if (ret || last.action == CHECK_WAKE)
 			return ret ?: -ECANCELED;
 	}
+	if (last.action >= REHEARSE) {
+		gs201_mark(s, 0x170);
+		ret = gs201_aoc_check(s, last.before.mif_requests);
+		if (ret)
+			return ret;
+		last.aoc_checked = true;
+	}
 
 	ret = gs201_gpu_save(s);
 	if (ret)
@@ -179,21 +202,36 @@ static int gs201_syscore_suspend(void *data)
 		last.gpu_down = !ret;
 	}
 	if (ret || last.action <= GPU_CYCLE)
-		goto restore_gpu;
+		goto restore_domains;
 	if (last.action == CHECK_CONTEXT) {
 		ret = gs201_context_save(s);
-		goto restore_gpu;
+		goto restore_domains;
 	}
 
+	if (last.action >= REHEARSE) {
+		ret = gs201_eh_down(s);
+		if (ret)
+			goto restore_domains;
+		last.eh_down = true;
+	}
 	ret = gs201_wake_arm(s);
 	if (!ret && last.action >= REHEARSE)
 		ret = gs201_context_save(s);
+	if (!ret && last.action >= REHEARSE)
+		ret = gs201_bus_prepare(s);
 	if (!ret)
 		ret = gs201_wake_enter(s);
 	if (!ret && last.action >= REHEARSE)
 		ret = gs201_acpm_sleep_stats(s->acpm, &last.before);
 	if (!ret && last.action >= REHEARSE)
 		ret = gs201_acpm_check_idle(s->acpm);
+
+	if (!ret && last.action == SLEEP_ONCE) {
+		last.reached = 0x701;
+		gs201_mark(s, last.reached);
+		WRITE_ONCE(armed, true);
+		return 0;
+	}
 
 	if (!ret && last.action == REHEARSE) {
 		/* Exercise the real unwinder with a wake pending before PSCI. */
@@ -209,12 +247,14 @@ static int gs201_syscore_suspend(void *data)
 
 	last.reached = readl(s->record + 4);
 	last.undo = gs201_wake_disarm(s, false);
+	if (gs201_bus_finish(s))
+		last.undo = -EIO;
 	if (last.undo)
 		ret = last.undo;
-restore_gpu:
+restore_domains:
 	if (!last.reached)
 		last.reached = readl(s->record + 4);
-	gpu_resume(s);
+	domains_resume(s);
 	return ret ?: -ECANCELED;
 }
 
@@ -234,6 +274,7 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		return -EBUSY;
 	seq_printf(m, "action %d\nresult %d\nreached %#x\ngpu_down %u\n",
 		   last.action, last.rc, last.reached, last.gpu_down);
+	seq_printf(m, "eh_down %u\naoc_checked %u\n", last.eh_down, last.aoc_checked);
 	seq_printf(m, "undo %d\nmask %08x %08x %08x\nstatus %08x %08x\n",
 		   last.undo, soc.wake.eint[0], soc.wake.eint[1], soc.wake.eint[2],
 		   soc.wake.status[0], soc.wake.status[1]);
@@ -243,12 +284,15 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		   soc.vcc_off, soc.ufs_mux, soc.ufs_pdn);
 	seq_printf(m, "saved %u\nunits %u\nchanged %u\n",
 		   soc.saved, soc.saved_units, soc.changed);
+	seq_printf(m, "noc_enabled %#x\nbus_enabled %#x\n",
+		   soc.noc_enabled, soc.bus_enabled);
 	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
 		   last.before.mif_down, last.before.early);
 	seq_printf(m, "after %u %u %u\n", last.after.soc_down,
 		   last.after.mif_down, last.after.early);
 	seq_printf(m, "cpu_hint_ok %u\nresumed %u\ncollapsed %u\nfaulted %u\n",
 		   last.last_cpu, last.resumed, last.collapsed, faulted);
+	seq_printf(m, "primed %u\nmif_requests %#x\n", rehearsed, last.before.mif_requests);
 	seq_printf(m, "rail_ctrl %02x %02x %02x %02x\n",
 		   soc.rails.ctrl[0], soc.rails.ctrl[1], soc.rails.ctrl[2], soc.rails.ctrl[3]);
 	seq_printf(m, "rail_verified %#x\nrail_restored %#x\nrail_error %d\n",
@@ -260,6 +304,29 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 static int gs201_status_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, gs201_status_show, NULL);
+}
+
+/* An independent, already programmed wake is required on a development board. */
+static int gs201_alarm_check(void)
+{
+	struct rtc_device *rtc = rtc_class_open("rtc0");
+	struct rtc_wkalrm alarm;
+	struct rtc_time now;
+	int ret;
+
+	if (!rtc)
+		return -ENODEV;
+
+	ret = rtc_read_alarm(rtc, &alarm);
+	if (!ret && (!alarm.enabled || alarm.pending))
+		ret = -ENXIO;
+	if (!ret)
+		ret = rtc_read_time(rtc, &now);
+	if (!ret && rtc_tm_to_time64(&alarm.time) - rtc_tm_to_time64(&now) < 3)
+		ret = -ETIME;
+
+	rtc_class_close(rtc);
+	return ret;
 }
 
 static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t count,
@@ -294,6 +361,8 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action = TEST_RAILS;
 	else if (sysfs_streq(buf, "rehearse"))
 		action = REHEARSE;
+	else if (sysfs_streq(buf, "sleep-once"))
+		action = SLEEP_ONCE;
 	else if (sysfs_streq(buf, "wake-check"))
 		action = CHECK_WAKE;
 	else if (sysfs_streq(buf, "wake-test"))
@@ -307,11 +376,18 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		mutex_unlock(&request_lock);
 		return -EIO;
 	}
+	if (action == SLEEP_ONCE && (!allow_platform_sleep || !rehearsed)) {
+		mutex_unlock(&request_lock);
+		return -EPERM;
+	}
+	rehearsed = false;
 	memset(&last, 0, sizeof(last));
 	memset(&soc.rails, 0, sizeof(soc.rails));
 	memset(&soc.wake, 0, sizeof(soc.wake));
 	soc.saved = 0;
 	soc.changed = 0;
+	soc.bus_enabled = 0;
+	soc.noc_enabled = 0;
 	soc.saved_units = 0;
 	soc.vcc_off = false;
 	soc.ufs_mux = 0;
@@ -321,8 +397,8 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 	writel(GS201_SLEEP_MAGIC, soc.record);
 	writel(action, soc.record + 8);
 	gs201_mark(&soc, 0);
-	ret = 0;
-	if (action >= CHECK_RAILS)
+	ret = action >= REHEARSE ? gs201_alarm_check() : 0;
+	if (!ret && action >= CHECK_RAILS)
 		ret = gs201_rails_prepare(&soc, action != CHECK_RAILS);
 	if (!ret && action != CHECK_RAILS && action != TEST_RAILS) {
 		WRITE_ONCE(owner, current);
@@ -334,6 +410,11 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		faulted = true;
 		ret = last.rail_rc ?: last.undo;
 	}
+	if (action == REHEARSE && ret == -EBUSY && !last.collapsed &&
+	    last.resumed && last.last_cpu && !faulted)
+		rehearsed = true;
+	if (action == SLEEP_ONCE && !ret && (!last.resumed || !last.collapsed))
+		ret = -EAGAIN;
 	last.rc = ret;
 	if (!last.reached)
 		last.reached = readl(soc.record + 4);
@@ -410,6 +491,9 @@ static int __init gs201_sleep_init(void)
 	if (ret)
 		goto remove;
 	ret = gs201_gpu_init(&soc);
+	if (ret)
+		goto remove;
+	ret = gs201_eh_init(&soc);
 	if (ret)
 		goto remove;
 

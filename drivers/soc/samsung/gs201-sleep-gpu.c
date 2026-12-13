@@ -10,7 +10,6 @@
  */
 #include <linux/arm-smccc.h>
 #include <linux/device.h>
-#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -26,8 +25,6 @@
 #define G3D_OPTION		0x0800
 #define G3D_AUTO_GATE		BIT(24)
 #define G3D_TZPC		0x27f10204
-#define GS201_SMC_PD_CONTEXT	0x82000410
-#define GS201_TZPC_RUNTIME	2
 #define GS201_SMC_PROTECTION	0x82002010
 #define GS201_PROT_G3D		12
 
@@ -95,27 +92,6 @@ int gs201_gpu_init(struct gs201_sleep *s)
 	return 0;
 }
 
-static int gpu_switch(struct gs201_sleep *s, u32 domain, bool on)
-{
-	unsigned int val;
-	int ret;
-
-	ret = regmap_update_bits(s->pmu, domain, BIT(0), on ? BIT(0) : 0);
-	if (ret)
-		return ret;
-	return regmap_read_poll_timeout_atomic(s->pmu, GS101_SUBBLK_STATUS(domain),
-					       val, !!(val & BIT(0)) == on, 10, 100000);
-}
-
-static int gpu_context(bool restore)
-{
-	struct arm_smccc_res res;
-
-	arm_smccc_smc(GS201_SMC_PD_CONTEXT, restore, G3D_TZPC, GS201_TZPC_RUNTIME,
-		      0, 0, 0, 0, &res);
-	return res.a0 ? -EIO : 0;
-}
-
 static int gpu_protect(struct gs201_gpu *gpu, bool enable)
 {
 	struct arm_smccc_res res;
@@ -178,7 +154,7 @@ int gs201_gpu_down(struct gs201_sleep *s)
 	/* Mark operations before a transition that could time out. */
 	gs201_mark(s, 0x110);
 	gpu->cores_off = true;
-	ret = gpu_switch(s, G3D_CORES, false);
+	ret = gs201_domain_switch(s, G3D_CORES, false);
 	if (ret)
 		return ret;
 	gs201_mark(s, 0x111);
@@ -186,7 +162,7 @@ int gs201_gpu_down(struct gs201_sleep *s)
 	if (ret)
 		return ret;
 	gs201_mark(s, 0x112);
-	ret = gpu_context(false);
+	ret = gs201_domain_context(G3D_TZPC, false);
 	if (ret)
 		return ret;
 	gpu->context_saved = true;
@@ -194,7 +170,7 @@ int gs201_gpu_down(struct gs201_sleep *s)
 	gs201_mark(s, 0x113);
 	writel(gpu->option & ~G3D_AUTO_GATE, gpu->cmu + G3D_OPTION);
 	gpu->top_off = true;
-	ret = gpu_switch(s, G3D_TOP, false);
+	ret = gs201_domain_switch(s, G3D_TOP, false);
 	if (!ret)
 		gs201_mark(s, 0x114);
 	return ret;
@@ -210,14 +186,14 @@ int gs201_gpu_up(struct gs201_sleep *s)
 		return 0;
 	if (gpu->top_off) {
 		gs201_mark(s, 0x120);
-		ret = gpu_switch(s, G3D_TOP, true);
+		ret = gs201_domain_switch(s, G3D_TOP, true);
 		if (ret)
 			return ret;
 		gpu->top_off = false;
 	}
 	if (gpu->context_saved) {
 		gs201_mark(s, 0x121);
-		ret = gpu_context(true);
+		ret = gs201_domain_context(G3D_TZPC, true);
 		if (ret)
 			return ret;
 		gs201_mark(s, 0x122);
@@ -234,7 +210,7 @@ int gs201_gpu_up(struct gs201_sleep *s)
 	}
 	if (gpu->cores_off) {
 		gs201_mark(s, 0x123);
-		ret = gpu_switch(s, G3D_CORES, true);
+		ret = gs201_domain_switch(s, G3D_CORES, true);
 		if (ret)
 			return ret;
 		gs201_mark(s, 0x124);

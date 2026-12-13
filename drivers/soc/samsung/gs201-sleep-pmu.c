@@ -6,6 +6,9 @@
  */
 #include <linux/bitfield.h>
 #include <linux/mfd/syscon.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 #include "gs201-sleep.h"
@@ -72,10 +75,53 @@ static int clear_pending(struct gs201_sleep *s, unsigned int group, u32 mask)
 	return regmap_write(s->intr, GS201_BID_CLEAR(group), pending & mask);
 }
 
+static void aoc_put(void *data)
+{
+	put_device(data);
+}
+
 int gs201_wake_init(struct gs201_sleep *s)
 {
+	struct device_node *np __free(device_node) = NULL;
+	struct platform_device *pdev;
+	struct resource res;
+	int idx, ret;
+
 	s->intr = syscon_regmap_lookup_by_compatible("google,gs201-pmu-intr-gen");
-	return PTR_ERR_OR_ZERO(s->intr);
+	if (IS_ERR(s->intr))
+		return PTR_ERR(s->intr);
+
+	np = of_find_compatible_node(NULL, NULL, "google,gs201-aoc");
+	if (!np || !of_device_is_available(np))
+		return 0;
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -ENODEV;
+	s->aoc = &pdev->dev;
+	ret = devm_add_action_or_reset(s->dev, aoc_put, s->aoc);
+	if (ret)
+		return ret;
+
+	/*
+	 * Read only the request and its acknowledgment in the ALIVE block.
+	 * BLK_AOC itself can be gated. Its registers must never be sampled here.
+	 */
+	idx = of_property_match_string(np, "reg-names", "aoc_req");
+	if (idx < 0 || of_address_to_resource(np, idx, &res) ||
+	    res.start != 0x181d0000 || resource_size(&res) < 0x44)
+		return -EINVAL;
+	s->aoc_req = devm_ioremap(s->dev, res.start, 0x44);
+	return s->aoc_req ? 0 : -ENOMEM;
+}
+
+/* A boot with older modules must fail closed even if suspend was requested. */
+int gs201_aoc_check(struct gs201_sleep *s, u32 requests)
+{
+	if (!s->aoc || !s->aoc->driver)
+		return (requests & BIT(1)) ? -EBUSY : 0;
+	if (!readl(s->aoc_req) || !readl(s->aoc_req + 0x40))
+		return -EBUSY;
+	return 0;
 }
 
 int gs201_check_hint(struct gs201_sleep *s)
