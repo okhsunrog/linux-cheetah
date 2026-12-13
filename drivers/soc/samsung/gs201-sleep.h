@@ -9,6 +9,13 @@
 struct device;
 struct regmap;
 
+struct gs201_rails {
+	u8 ctrl[4];
+	u8 attempted;
+	u8 verified;
+	u8 restored;
+};
+
 struct gs201_wake {
 	u32 eint[3];
 	u32 status[2];
@@ -27,6 +34,7 @@ struct gs201_sleep {
 	struct regmap *pmu;
 	struct regmap *intr;
 	struct gs201_wake wake;
+	struct gs201_rails rails;
 	struct acpm_handle *acpm;
 	void __iomem *record;
 	struct gs201_gpu *gpu;
@@ -47,6 +55,9 @@ static inline void gs201_mark(struct gs201_sleep *s, u32 step)
 	writel(step, s->record + 4);
 	readl(s->record + 4);
 }
+
+int gs201_rails_prepare(struct gs201_sleep *s, bool change);
+int gs201_rails_finish(struct gs201_sleep *s);
 
 int gs201_context_init(struct gs201_sleep *s);
 int gs201_context_save(struct gs201_sleep *s);

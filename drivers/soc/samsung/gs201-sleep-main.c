@@ -6,6 +6,8 @@
  */
 #define pr_fmt(fmt) "gs201-sleep: " fmt
 #include <linux/cpu.h>
+#include <linux/cpu_pm.h>
+#include <linux/device.h>
 #include <linux/debugfs.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/module.h>
@@ -30,20 +32,104 @@ enum gs201_action {
 	CHECK_WAKE,
 	TEST_WAKE,
 	CHECK_CONTEXT,
+	CHECK_RAILS,
+	TEST_RAILS,
+	REHEARSE,
 };
 
 static struct gs201_sleep soc;
 static struct dentry *control;
 static DEFINE_MUTEX(request_lock);
 static struct task_struct *owner;
+static bool armed;
+static bool faulted;
 static struct {
 	enum gs201_action action;
 	int rc;
 	u32 reached;
 	bool gpu_down;
 	int undo;
+	int rail_rc;
+	bool last_cpu;
+	bool resumed;
+	bool collapsed;
 	struct gs201_sleep_stats before;
+	struct gs201_sleep_stats after;
 } last;
+
+/* Catch an idle notifier replacing CPU_INFORM after syscore preparation. */
+static int gs201_cpu_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	int ret;
+
+	if (event != CPU_PM_ENTER || !READ_ONCE(armed))
+		return NOTIFY_DONE;
+	gs201_mark(&soc, 0x710);
+	ret = gs201_check_hint(&soc);
+	if (ret)
+		return notifier_from_errno(ret);
+	last.last_cpu = true;
+	gs201_mark(&soc, 0x711);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block cpu_pm_nb = {
+	.notifier_call = gs201_cpu_pm,
+	.priority = INT_MIN,
+};
+
+static void gpu_resume(struct gs201_sleep *s)
+{
+	int ret = gs201_gpu_up(s);
+
+	/* Never allow the GPU driver to DMA with missing isolation context. */
+	if (ret)
+		panic("gs201-sleep: unable to recover GPU, step %#x (%d)",
+		      readl(s->record + 4), ret);
+}
+
+static void gs201_syscore_resume(void *data)
+{
+	struct gs201_sleep *s = data;
+	int ret = -EAGAIN;
+	unsigned int i;
+
+	if (!READ_ONCE(armed))
+		return;
+	WRITE_ONCE(armed, false);
+	gs201_mark(s, 0x720);
+	for (i = 0; i < 3 && ret == -EAGAIN; i++)
+		ret = gs201_acpm_sleep_stats(s->acpm, &last.after);
+	if (ret)
+		panic("gs201-sleep: lost firmware transition counters (%d)", ret);
+
+	last.collapsed = last.before.soc_down != last.after.soc_down;
+	ret = gs201_read_wakeup(s);
+	if (ret)
+		last.undo = ret;
+
+	/* Re-establish the saved DMA and GPIO state before pad release. */
+	if (last.collapsed) {
+		ret = gs201_context_restore_units(s);
+		if (!ret)
+			ret = gs201_pads_restore(s);
+		if (ret)
+			panic("gs201-sleep: unsafe DMA or pad state, step %#x (%d)",
+			      readl(s->record + 4), ret);
+	}
+
+	ret = gs201_wake_disarm(s, last.collapsed);
+	if (ret)
+		last.undo = ret;
+	if (last.collapsed) {
+		ret = gs201_context_exit(s);
+		if (ret)
+			panic("gs201-sleep: unable to restore clocks or pads (%d)", ret);
+	}
+	gpu_resume(s);
+	last.resumed = true;
+	gs201_mark(s, 0x730);
+}
 
 /*
  * All devices have completed suspend_noirq. IRQs and the other CPUs are
@@ -53,7 +139,7 @@ static struct {
 static int gs201_syscore_suspend(void *data)
 {
 	struct gs201_sleep *s = data;
-	int ret, restore;
+	int ret;
 
 	if (pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
@@ -92,30 +178,49 @@ static int gs201_syscore_suspend(void *data)
 		ret = gs201_gpu_down(s);
 		last.gpu_down = !ret;
 	}
-	if (!ret && last.action >= TEST_WAKE) {
-		if (last.action == CHECK_CONTEXT) {
-			ret = gs201_context_save(s);
-		} else {
-			ret = gs201_wake_arm(s);
-			if (!ret)
-				ret = gs201_wake_enter(s);
-		}
-		last.reached = readl(s->record + 4);
-		last.undo = gs201_wake_disarm(s, false);
-		if (last.undo)
-			ret = last.undo;
-	} else {
-		last.reached = readl(s->record + 4);
+	if (ret || last.action <= GPU_CYCLE)
+		goto restore_gpu;
+	if (last.action == CHECK_CONTEXT) {
+		ret = gs201_context_save(s);
+		goto restore_gpu;
 	}
-	restore = gs201_gpu_up(s);
-	if (restore)
-		panic("gs201-sleep: unable to recover GPU, step %#x (%d)",
-		      readl(s->record + 4), restore);
+
+	ret = gs201_wake_arm(s);
+	if (!ret && last.action >= REHEARSE)
+		ret = gs201_context_save(s);
+	if (!ret)
+		ret = gs201_wake_enter(s);
+	if (!ret && last.action >= REHEARSE)
+		ret = gs201_acpm_sleep_stats(s->acpm, &last.before);
+	if (!ret && last.action >= REHEARSE)
+		ret = gs201_acpm_check_idle(s->acpm);
+
+	if (!ret && last.action == REHEARSE) {
+		/* Exercise the real unwinder with a wake pending before PSCI. */
+		pm_system_wakeup();
+		if (pm_wakeup_pending()) {
+			last.reached = 0x700;
+			gs201_mark(s, last.reached);
+			WRITE_ONCE(armed, true);
+			return 0;
+		}
+		ret = -EIO;
+	}
+
+	last.reached = readl(s->record + 4);
+	last.undo = gs201_wake_disarm(s, false);
+	if (last.undo)
+		ret = last.undo;
+restore_gpu:
+	if (!last.reached)
+		last.reached = readl(s->record + 4);
+	gpu_resume(s);
 	return ret ?: -ECANCELED;
 }
 
 static const struct syscore_ops gs201_ops = {
 	.suspend = gs201_syscore_suspend,
+	.resume = gs201_syscore_resume,
 };
 
 static struct syscore gs201_core = {
@@ -140,6 +245,14 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		   soc.saved, soc.saved_units, soc.changed);
 	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
 		   last.before.mif_down, last.before.early);
+	seq_printf(m, "after %u %u %u\n", last.after.soc_down,
+		   last.after.mif_down, last.after.early);
+	seq_printf(m, "cpu_hint_ok %u\nresumed %u\ncollapsed %u\nfaulted %u\n",
+		   last.last_cpu, last.resumed, last.collapsed, faulted);
+	seq_printf(m, "rail_ctrl %02x %02x %02x %02x\n",
+		   soc.rails.ctrl[0], soc.rails.ctrl[1], soc.rails.ctrl[2], soc.rails.ctrl[3]);
+	seq_printf(m, "rail_verified %#x\nrail_restored %#x\nrail_error %d\n",
+		   soc.rails.verified, soc.rails.restored, last.rail_rc);
 	mutex_unlock(&request_lock);
 	return 0;
 }
@@ -175,6 +288,12 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action = TEST_PADS;
 	else if (sysfs_streq(buf, "context-check"))
 		action = CHECK_CONTEXT;
+	else if (sysfs_streq(buf, "rails-check"))
+		action = CHECK_RAILS;
+	else if (sysfs_streq(buf, "rails-test"))
+		action = TEST_RAILS;
+	else if (sysfs_streq(buf, "rehearse"))
+		action = REHEARSE;
 	else if (sysfs_streq(buf, "wake-check"))
 		action = CHECK_WAKE;
 	else if (sysfs_streq(buf, "wake-test"))
@@ -184,7 +303,12 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 
 	if (!mutex_trylock(&request_lock))
 		return -EBUSY;
+	if (faulted) {
+		mutex_unlock(&request_lock);
+		return -EIO;
+	}
 	memset(&last, 0, sizeof(last));
+	memset(&soc.rails, 0, sizeof(soc.rails));
 	memset(&soc.wake, 0, sizeof(soc.wake));
 	soc.saved = 0;
 	soc.changed = 0;
@@ -197,9 +321,19 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 	writel(GS201_SLEEP_MAGIC, soc.record);
 	writel(action, soc.record + 8);
 	gs201_mark(&soc, 0);
-	WRITE_ONCE(owner, current);
-	ret = pm_suspend(PM_SUSPEND_MEM);
-	WRITE_ONCE(owner, NULL);
+	ret = 0;
+	if (action >= CHECK_RAILS)
+		ret = gs201_rails_prepare(&soc, action != CHECK_RAILS);
+	if (!ret && action != CHECK_RAILS && action != TEST_RAILS) {
+		WRITE_ONCE(owner, current);
+		ret = pm_suspend(PM_SUSPEND_MEM);
+		WRITE_ONCE(owner, NULL);
+	}
+	last.rail_rc = gs201_rails_finish(&soc);
+	if (last.rail_rc || last.undo) {
+		faulted = true;
+		ret = last.rail_rc ?: last.undo;
+	}
 	last.rc = ret;
 	if (!last.reached)
 		last.reached = readl(soc.record + 4);
@@ -207,7 +341,9 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action, ret, last.reached, readl(soc.record + 4));
 	gs201_mark(&soc, 0xff);
 	mutex_unlock(&request_lock);
-	return ret ? ret : count;
+	if (ret)
+		return ret;
+	return count;
 }
 
 static const struct file_operations gs201_fops = {
@@ -277,11 +413,15 @@ static int __init gs201_sleep_init(void)
 	if (ret)
 		goto remove;
 
+	ret = cpu_pm_register_notifier(&cpu_pm_nb);
+	if (ret)
+		goto remove;
 	register_syscore(&gs201_core);
 	control = debugfs_create_file("gs201_sleep", 0600, NULL, NULL, &gs201_fops);
 	if (IS_ERR(control)) {
 		ret = PTR_ERR(control);
 		unregister_syscore(&gs201_core);
+		cpu_pm_unregister_notifier(&cpu_pm_nb);
 		goto remove;
 	}
 	return 0;
@@ -294,6 +434,7 @@ static void __exit gs201_sleep_exit(void)
 {
 	debugfs_remove(control);
 	unregister_syscore(&gs201_core);
+	cpu_pm_unregister_notifier(&cpu_pm_nb);
 	root_device_unregister(soc.dev);
 }
 
