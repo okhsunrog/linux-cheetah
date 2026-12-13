@@ -240,6 +240,7 @@ struct vif_saved_ie {
  * @cqm_rssi_low: Lower RSSI limit for CQM monitoring
  * @cqm_rssi_high: Upper RSSI limit for CQM monitoring
  * @cqm_rssi_last: Last RSSI reading for CQM monitoring
+ * @disassoc: confirmation of the last primary STA disconnect by firmware.
  */
 struct brcmf_cfg80211_vif {
 	struct brcmf_if *ifp;
@@ -257,6 +258,7 @@ struct brcmf_cfg80211_vif {
 	s32 cqm_rssi_low;
 	s32 cqm_rssi_high;
 	s32 cqm_rssi_last;
+	atomic_t disassoc;
 };
 
 /* association inform */

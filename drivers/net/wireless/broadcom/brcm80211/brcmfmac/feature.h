@@ -73,11 +73,13 @@
  * AUTO_AUTH: workaround needed for automatic authentication type.
  * NEED_MPC: driver needs to disable MPC during scanning operation.
  * P2P_DISC_INDEX: discovery uses the primary ifidx without IF_ADD/DEL.
+ * DISASSOC_LINK: a successful station DISASSOC ends with a LINK down event.
  */
 #define BRCMF_QUIRK_LIST \
 	BRCMF_QUIRK_DEF(AUTO_AUTH) \
 	BRCMF_QUIRK_DEF(NEED_MPC) \
-	BRCMF_QUIRK_DEF(P2P_DISC_INDEX)
+	BRCMF_QUIRK_DEF(P2P_DISC_INDEX) \
+	BRCMF_QUIRK_DEF(DISASSOC_LINK)
 
 #define BRCMF_FEAT_DEF(_f) \
 	BRCMF_FEAT_ ## _f,

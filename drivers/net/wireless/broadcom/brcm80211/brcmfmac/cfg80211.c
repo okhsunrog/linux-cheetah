@@ -89,6 +89,12 @@
 
 #define BRCMF_PS_MAX_TIMEOUT_MS		2000
 
+enum brcmf_disassoc_state {
+	BRCMF_DISASSOC_UNKNOWN,
+	BRCMF_DISASSOC_WAIT_LINK,
+	BRCMF_DISASSOC_CONFIRMED,
+};
+
 static int brcmf_pm2_sleep_ret = -1;
 module_param_named(pm2_sleep_ret, brcmf_pm2_sleep_ret, int, 0644);
 MODULE_PARM_DESC(pm2_sleep_ret,
@@ -1434,6 +1440,8 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
 		brcmf_dbg(INFO, "IF Type = %s\n", brcmf_is_ibssmode(vif) ?
 			  "Adhoc" : "Infra");
 	}
+	if (ndev->ieee80211_ptr->iftype != type)
+		atomic_set(&vif->disassoc, BRCMF_DISASSOC_UNKNOWN);
 	ndev->ieee80211_ptr->iftype = type;
 
 	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
@@ -1787,6 +1795,7 @@ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
 	brcmf_dbg(TRACE, "Enter\n");
 
 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state)) {
+		atomic_set(&vif->disassoc, BRCMF_DISASSOC_UNKNOWN);
 		if (bus_up) {
 			brcmf_dbg(INFO, "Call WLC_DISASSOC to stop excess roaming\n");
 			err = brcmf_fil_cmd_data_set(vif->ifp,
@@ -2544,6 +2553,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	else
 		brcmf_dbg(TRACE, "Applied Vndr IEs for Assoc request\n");
 
+	atomic_set(&ifp->vif->disassoc, BRCMF_DISASSOC_UNKNOWN);
 	set_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
 
 	if (chan) {
@@ -2760,10 +2770,16 @@ brcmf_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
 
 	memcpy(&scbval.ea, &profile->bssid, ETH_ALEN);
 	scbval.val = cpu_to_le32(reason_code);
+	/* LINK can arrive on the event worker before the ioctl returns. */
+	if (!ifp->ifidx && ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+	    brcmf_feat_is_quirk_enabled(ifp, BRCMF_FEAT_QUIRK_DISASSOC_LINK))
+		atomic_set(&ifp->vif->disassoc, BRCMF_DISASSOC_WAIT_LINK);
 	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_DISASSOC,
 				     &scbval, sizeof(scbval));
-	if (err)
+	if (err) {
+		atomic_set(&ifp->vif->disassoc, BRCMF_DISASSOC_UNKNOWN);
 		bphy_err(drvr, "error (%d)\n", err);
+	}
 
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
@@ -4145,6 +4161,19 @@ static __always_inline void brcmf_delay(u32 ms)
 	}
 }
 
+/*
+ * The same STA may be closed twice before wiphy_suspend(). Always run
+ * local cleanup. Keep the legacy settling delay for unknown firmware,
+ * missing LINK events and any new disassociation from brcmf_link_down().
+ */
+static void brcmf_link_down_and_wait(struct brcmf_cfg80211_vif *vif)
+{
+	brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
+	if (vif->wdev.iftype != NL80211_IFTYPE_STATION ||
+	    atomic_read(&vif->disassoc) != BRCMF_DISASSOC_CONFIRMED)
+		brcmf_delay(500);
+}
+
 static s32 brcmf_config_wowl_pattern(struct brcmf_if *ifp, u8 cmd[4],
 				     u8 *pattern, u32 patternsize, u8 *mask,
 				     u32 packet_offset)
@@ -4446,12 +4475,7 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 			 * disassociate from AP to save power while system is
 			 * in suspended state
 			 */
-			brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
-			/* Make sure WPA_Supplicant receives all the event
-			 * generated due to DISASSOC call to the fw to keep
-			 * the state fw and WPA_Supplicant state consistent
-			 */
-			brcmf_delay(500);
+			brcmf_link_down_and_wait(vif);
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
@@ -6747,6 +6771,7 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 	if (brcmf_is_apmode(ifp->vif)) {
 		err = brcmf_notify_connect_status_ap(cfg, ndev, e, data);
 	} else if (brcmf_is_linkup(ifp->vif, e)) {
+		atomic_set(&ifp->vif->disassoc, BRCMF_DISASSOC_UNKNOWN);
 		brcmf_dbg(CONN, "Linkup\n");
 		if (brcmf_is_ibssmode(ifp->vif)) {
 			brcmf_inform_ibss(cfg, ndev, e->addr);
@@ -6783,6 +6808,14 @@ brcmf_notify_connect_status(struct brcmf_if *ifp,
 			if (ndev != cfg_to_ndev(cfg))
 				complete(&cfg->vif_disabled);
 			brcmf_net_setcarrier(ifp, false);
+		} else if (e->event_code == BRCMF_E_LINK && !e->flags &&
+			   e->status == BRCMF_E_STATUS_SUCCESS &&
+			   e->reason == BRCMF_E_REASON_DEAUTH &&
+			   !e->ifidx && !e->bsscfgidx &&
+			   is_valid_ether_addr(e->addr) &&
+			   ether_addr_equal(profile->bssid, e->addr)) {
+			atomic_cmpxchg(&ifp->vif->disassoc, BRCMF_DISASSOC_WAIT_LINK,
+				       BRCMF_DISASSOC_CONFIRMED);
 		}
 	} else if (brcmf_is_nonetwork(cfg, e)) {
 		if (brcmf_is_ibssmode(ifp->vif))
@@ -8015,15 +8048,8 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
 	 * While going down, if associated with AP disassociate
 	 * from AP to save power
 	 */
-	if (check_vif_up(ifp->vif)) {
-		brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true);
-
-		/* Make sure WPA_Supplicant receives all the event
-		   generated due to DISASSOC call to the fw to keep
-		   the state fw and WPA_Supplicant state consistent
-		 */
-		brcmf_delay(500);
-	}
+	if (check_vif_up(ifp->vif))
+		brcmf_link_down_and_wait(ifp->vif);
 
 	brcmf_abort_scanning(cfg);
 	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
