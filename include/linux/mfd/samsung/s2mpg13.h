@@ -3,7 +3,7 @@
  * Copyright 2015 Samsung Electronics
  *
  * Registers of the Samsung S2MPG13 PMIC, the sub-PMIC used with Google's
- * gs201 SoC. Only what the LDO regulators, the GPIOs, the NTC ADC and the
+ * gs201 SoC. Only what BUCKA, the LDOs, the GPIOs, the NTC ADC and the
  * power meter need so far.
  */
 
@@ -41,6 +41,8 @@ enum s2mpg13_pmic_reg {
 	S2MPG13_PMIC_INT2M,
 	S2MPG13_PMIC_INT3M,
 	S2MPG13_PMIC_INT4M,
+	S2MPG13_PMIC_BUCKA_CTRL = 0x26,
+	S2MPG13_PMIC_BUCKA_OUT = 0x27,
 	S2MPG13_PMIC_L1S_CTRL = 0x2c,
 	S2MPG13_PMIC_L2S_CTRL,
 	S2MPG13_PMIC_L3S_CTRL,
@@ -140,7 +142,7 @@ enum s2mpg13_meter_reg {
 #define S2MPG13_GPIO_SET_OUT		BIT(5)
 #define S2MPG13_GPIO_SET_OUT_EN		BIT(6)
 
-/* LDO regulators */
+/* Regulators */
 enum s2mpg13_regulators {
 	S2MPG13_LDO1,
 	S2MPG13_LDO2,
@@ -170,6 +172,7 @@ enum s2mpg13_regulators {
 	S2MPG13_LDO26,
 	S2MPG13_LDO27,
 	S2MPG13_LDO28,
+	S2MPG13_BUCKA,
 	S2MPG13_REGULATOR_MAX,
 };
 
