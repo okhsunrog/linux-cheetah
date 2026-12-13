@@ -27,6 +27,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/soc/samsung/gs201-pinctrl.h>
 
 #include "../core.h"
@@ -568,6 +569,20 @@ static void samsung_gpio_set_value(struct gpio_chip *gc,
 	if (value)
 		data |= 1 << offset;
 	writel(data, reg + type->reg_offset[PINCFG_TYPE_DAT]);
+
+	/*
+	 * On GS201 the HSI2 controller asserts PCIe PERST# in suspend_noirq,
+	 * after we have saved the bank. Reflect late GPIO writes in the saved
+	 * latch, including any deassertion in resume_noirq on the abort path.
+	 * Only update this output, never copy a transient input into the latch.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    READ_ONCE(bank->drvdata->snapshot) && !strcmp(bank->name, "gph2") &&
+	    of_device_is_compatible(bank->drvdata->dev->of_node, "google,gs201-pinctrl")) {
+		u32 *saved = &bank->pm_save[PINCFG_TYPE_DAT];
+
+		*saved = (*saved & ~BIT(offset)) | (data & BIT(offset));
+	}
 }
 
 /* gpiolib gpio_set callback function */
@@ -1390,7 +1405,7 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
 	if (drvdata->retention_ctrl && drvdata->retention_ctrl->enable)
 		drvdata->retention_ctrl->enable(drvdata);
 
-	drvdata->snapshot = true;
+	WRITE_ONCE(drvdata->snapshot, true);
 	drvdata->restored = false;
 	return 0;
 }
@@ -1414,7 +1429,7 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 		drvdata->restored = false;
 		return 0;
 	}
-	drvdata->snapshot = false;
+	WRITE_ONCE(drvdata->snapshot, false);
 
 	/*
 	 * enable clock before the callback, as we don't want to have to deal
