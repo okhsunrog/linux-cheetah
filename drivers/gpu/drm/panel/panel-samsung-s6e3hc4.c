@@ -59,10 +59,9 @@ MODULE_PARM_DESC(allow_lhbm,
 
 /*
  * Unprepare puts the panel to sleep (display off, sleep in) but keeps its
- * supplies on and does not hold it in reset, as Android does on a normal
- * screen blank. Removing the supplies flashes a band of garbage at the bottom
- * of the panel for a few frames. The next prepare skips the power-up and the
- * reset and sends the init sequence again (it starts with sleep out).
+ * supplies on and does not hold it in reset. Asserting reset on blank has
+ * produced a visible flash. Unlike the vendor OFF path, the next prepare
+ * normally skips reset and starts the init sequence with sleep out.
  */
 static bool soft_sleep = true;
 module_param(soft_sleep, bool, 0644);
@@ -70,7 +69,7 @@ MODULE_PARM_DESC(soft_sleep,
 		 "Keep power and skip reset after the first native init (default: on)");
 
 /* Keep the original sequence available for paired wake measurements. */
-static bool single_off;
+static bool single_off = true;
 module_param(single_off, bool, 0644);
 MODULE_PARM_DESC(single_off,
 		 "Skip a duplicate display-off sequence after successful backlight blanking");
@@ -539,11 +538,23 @@ static void s6e3hc4_display_on(struct mipi_dsi_multi_context *ctx)
 	mipi_dsi_dcs_set_display_on_multi(ctx);
 }
 
-static void s6e3hc4_display_off(struct mipi_dsi_multi_context *ctx)
+static void s6e3hc4_display_off(struct mipi_dsi_multi_context *ctx, bool parked)
 {
+	/*
+	 * DECON has parked a black frame at 60 Hz. Force manual HS mode,
+	 * changeable TE and HBM off even when the last rate was already 60.
+	 * With vblank off, use the vendor 5.10 fallback of one full frame
+	 * before Display Off, then settle VREG and AMP before Sleep In.
+	 */
+	if (parked) {
+		s6e3hc4_write_rate(ctx, 60, false);
+		mipi_dsi_msleep(ctx, DIV_ROUND_UP(MSEC_PER_SEC, 60));
+	}
+
 	mipi_dsi_dcs_set_display_off_multi(ctx);
-	/* let the panel finish the frame it is showing before the supply changes */
-	mipi_dsi_msleep(ctx, 20);
+	/* A standalone backlight blank can still have a frame in flight. */
+	if (!parked)
+		mipi_dsi_msleep(ctx, 20);
 	s6e3hc4_unlock_lvl2(ctx);
 	s6e3hc4_sync_begin(ctx);
 	/* VREG 4.5 V */
@@ -554,17 +565,23 @@ static void s6e3hc4_display_off(struct mipi_dsi_multi_context *ctx)
 	mipi_dsi_dcs_write_seq_multi(ctx, 0xf4, 0x50);
 	s6e3hc4_sync_end(ctx);
 	s6e3hc4_lock_lvl2(ctx);
+	if (parked)
+		mipi_dsi_msleep(ctx, 20);
 }
 
 /* Called with ctx->lock held. Only a completed transfer suppresses a retry. */
 static int s6e3hc4_blank_locked(struct s6e3hc4 *ctx, bool repeat)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	bool parked;
 
 	if (ctx->display_off && !repeat)
 		return 0;
 
-	s6e3hc4_display_off(&dsi_ctx);
+	/* Leave the inherited handoff and independent bl_power path alone. */
+	parked = !ctx->inherited && !ctx->display_off && ctx->hz == 60 &&
+		 (ctx->bl->props.state & BL_CORE_FBBLANK);
+	s6e3hc4_display_off(&dsi_ctx, parked);
 	if (!dsi_ctx.accum_err)
 		ctx->display_off = true;
 
