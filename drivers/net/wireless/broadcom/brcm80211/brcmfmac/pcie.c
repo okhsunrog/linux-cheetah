@@ -4167,6 +4167,17 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 
 	/* Check if device is still up and running, if so we are ready */
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+		/*
+		 * PERST# can reset the BCM4389 PCIe configuration while the
+		 * firmware survives D3. BAR1 then maps address zero even if
+		 * tcm_win still says 4 MiB. Resync the window and restore BAR
+		 * coherency before touching the firmware rings or mailbox.
+		 */
+		if (devinfo->pdev->device == BRCM_PCIE_4389_DEVICE_ID) {
+			brcmf_pcie_tcm_win_reset(devinfo);
+			brcmf_pcie_set_bar_coherent(devinfo);
+		}
+
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/*
 		 * With mailbox data as control messages there is no D0 inform:
