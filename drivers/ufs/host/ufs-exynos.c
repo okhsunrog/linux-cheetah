@@ -2168,11 +2168,21 @@ static int gs101_ufs_post_link(struct exynos_ufs *ufs)
 static int gs201_ufs_pre_link(struct exynos_ufs *ufs)
 {
 	struct ufs_hba *hba = ufs->hba;
+	int ret;
 
 	/* Program the PCS for the 38.4 MHz reference clock used on gs201 */
 	ufshcd_dme_set(hba, UIC_ARG_MIB(0x200), 0x40);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(0x202), 0x02);
 	ufshcd_dme_set(hba, UIC_ARG_MIB(0x200), 0x0);
+
+	/*
+	 * Link startup can run again with the CPort still connected from
+	 * the last attempt. T_PEERDEVICEID is locked until the CPort is
+	 * idle, just as when programming it after link startup.
+	 */
+	ret = ufshcd_dme_set(hba, UIC_ARG_MIB(T_CONNECTIONSTATE), CPORT_IDLE);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
 
 	return gs101_ufs_pre_link(ufs);
 }
