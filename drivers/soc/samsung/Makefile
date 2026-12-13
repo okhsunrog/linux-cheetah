@@ -15,3 +15,6 @@ obj-$(CONFIG_GS201_BCL)	+= gs201-bcl.o
 obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
 
 obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
+
+obj-$(CONFIG_GS201_SLEEP)	+= gs201-sleep.o
+gs201-sleep-y			:= gs201-sleep-main.o gs201-sleep-gpu.o

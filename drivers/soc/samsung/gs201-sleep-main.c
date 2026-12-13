@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pixel 7 Pro system sleep. PSCI remains the platform suspend provider.
+ * Bind the controlled diagnostic request to the task executing pm_suspend,
+ * never to a future suspend or a persistent mem_sleep setting.
+ */
+#define pr_fmt(fmt) "gs201-sleep: " fmt
+#include <linux/cpu.h>
+#include <linux/debugfs.h>
+#include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of_address.h>
+#include <linux/seq_file.h>
+#include <linux/soc/samsung/exynos-pmu.h>
+#include <linux/suspend.h>
+#include <linux/syscore_ops.h>
+#include <linux/uaccess.h>
+
+#include "gs201-sleep.h"
+
+#define GS201_SLEEP_MAGIC	0x47533231
+
+enum gs201_action {
+	SLEEP_OFF,
+	GPU_SAVE,
+	GPU_CYCLE,
+};
+
+static struct gs201_sleep soc;
+static struct dentry *control;
+static DEFINE_MUTEX(request_lock);
+static struct task_struct *owner;
+static struct {
+	enum gs201_action action;
+	int rc;
+	u32 reached;
+	bool gpu_down;
+	struct gs201_sleep_stats before;
+} last;
+
+/*
+ * All devices have completed suspend_noirq. IRQs and the other CPUs are
+ * off. This callback must unwind its own failures, including a deliberate
+ * rejection before PSCI. The core only resumes successful callbacks.
+ */
+static int gs201_syscore_suspend(void *data)
+{
+	struct gs201_sleep *s = data;
+	int ret, restore;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	if (READ_ONCE(owner) != current)
+		return -EPERM;
+
+	gs201_mark(s, 1);
+	if (smp_processor_id() || num_online_cpus() != 1)
+		return -EBUSY;
+	ret = gs201_acpm_sleep_stats(s->acpm, &last.before);
+	if (ret)
+		return ret;
+	ret = gs201_acpm_check_idle(s->acpm);
+	if (ret)
+		return ret;
+
+	ret = gs201_gpu_save(s);
+	if (ret)
+		return ret;
+	if (last.action == GPU_CYCLE) {
+		ret = gs201_gpu_down(s);
+		last.gpu_down = !ret;
+	}
+	last.reached = readl(s->record + 4);
+	restore = gs201_gpu_up(s);
+	if (restore)
+		panic("gs201-sleep: unable to recover GPU, step %#x (%d)",
+		      readl(s->record + 4), restore);
+	return ret ?: -ECANCELED;
+}
+
+static const struct syscore_ops gs201_ops = {
+	.suspend = gs201_syscore_suspend,
+};
+
+static struct syscore gs201_core = {
+	.ops = &gs201_ops,
+	.data = &soc,
+};
+
+static int gs201_status_show(struct seq_file *m, void *unused)
+{
+	if (!mutex_trylock(&request_lock))
+		return -EBUSY;
+	seq_printf(m, "action %d\nresult %d\nreached %#x\ngpu_down %u\n",
+		   last.action, last.rc, last.reached, last.gpu_down);
+	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
+		   last.before.mif_down, last.before.early);
+	mutex_unlock(&request_lock);
+	return 0;
+}
+
+static int gs201_status_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, gs201_status_show, NULL);
+}
+
+static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t count,
+			     loff_t *ppos)
+{
+	enum gs201_action action;
+	char buf[24];
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(buf) || *ppos)
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+	buf[count] = 0;
+	if (sysfs_streq(buf, "gpu-save"))
+		action = GPU_SAVE;
+	else if (sysfs_streq(buf, "gpu-cycle"))
+		action = GPU_CYCLE;
+	else
+		return -EINVAL;
+
+	if (!mutex_trylock(&request_lock))
+		return -EBUSY;
+	memset(&last, 0, sizeof(last));
+	last.action = action;
+	writel(GS201_SLEEP_MAGIC, soc.record);
+	writel(action, soc.record + 8);
+	gs201_mark(&soc, 0);
+	WRITE_ONCE(owner, current);
+	ret = pm_suspend(PM_SUSPEND_MEM);
+	WRITE_ONCE(owner, NULL);
+	last.rc = ret;
+	pr_info("action %u, result %d, reached %#x, last step %#x\n",
+		action, ret, last.reached, readl(soc.record + 4));
+	gs201_mark(&soc, 0xff);
+	mutex_unlock(&request_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations gs201_fops = {
+	.owner = THIS_MODULE,
+	.open = gs201_status_open,
+	.read = seq_read,
+	.write = gs201_request,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int gs201_record_init(struct gs201_sleep *s)
+{
+	struct device_node *np __free(device_node) =
+		of_find_node_by_path("/reserved-memory/suspend-diag@fd90c000");
+	struct resource res;
+
+	if (!np || of_address_to_resource(np, 0, &res) ||
+	    !of_property_present(np, "no-map") || res.start != 0xfd90c000 ||
+	    resource_size(&res) != SZ_4K)
+		return -ENODEV;
+
+	s->record = devm_ioremap(s->dev, res.start, SZ_4K);
+	if (!s->record)
+		return -ENOMEM;
+	if (readl(s->record) == GS201_SLEEP_MAGIC)
+		pr_info("previous action %u stopped at %#x\n", readl(s->record + 8),
+			readl(s->record + 4));
+	return 0;
+}
+
+static int __init gs201_sleep_init(void)
+{
+	struct device_node *np __free(device_node) = NULL;
+	int ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah"))
+		return -ENODEV;
+	soc.pmu = exynos_get_pmu_regmap();
+	if (IS_ERR(soc.pmu))
+		return PTR_ERR(soc.pmu);
+	np = of_find_compatible_node(NULL, NULL, "google,gs201-acpm-ipc");
+	if (!np)
+		return -ENODEV;
+	soc.dev = root_device_register("gs201-sleep");
+	if (IS_ERR(soc.dev))
+		return PTR_ERR(soc.dev);
+
+	soc.acpm = devm_acpm_get_by_node(soc.dev, np);
+	if (IS_ERR(soc.acpm)) {
+		ret = PTR_ERR(soc.acpm);
+		goto remove;
+	}
+	ret = gs201_record_init(&soc);
+	if (ret)
+		goto remove;
+	ret = gs201_gpu_init(&soc);
+	if (ret)
+		goto remove;
+
+	register_syscore(&gs201_core);
+	control = debugfs_create_file("gs201_sleep", 0600, NULL, NULL, &gs201_fops);
+	if (IS_ERR(control)) {
+		ret = PTR_ERR(control);
+		unregister_syscore(&gs201_core);
+		goto remove;
+	}
+	return 0;
+remove:
+	root_device_unregister(soc.dev);
+	return ret;
+}
+
+static void __exit gs201_sleep_exit(void)
+{
+	debugfs_remove(control);
+	unregister_syscore(&gs201_core);
+	root_device_unregister(soc.dev);
+}
+
+module_init(gs201_sleep_init);
+module_exit(gs201_sleep_exit);
+MODULE_DESCRIPTION("Cheetah GS201 system suspend coordinator");
+MODULE_LICENSE("GPL");
