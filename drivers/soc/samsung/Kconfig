@@ -87,14 +87,18 @@ config GS201_BCL
 	  will be called gs201-bcl.
 
 config GS201_SLEEP
-	tristate "Google Tensor G2 Cheetah platform sleep diagnostics"
+	tristate "Google Tensor G2 Cheetah suspend to RAM"
 	depends on ARCH_EXYNOS && ARM64 && EXYNOS_PMU
-	depends on EXYNOS_ACPM_PROTOCOL && SUSPEND && DEBUG_FS
+	depends on EXYNOS_ACPM_PROTOCOL && SUSPEND
 	depends on PINCTRL_EXYNOS_ARM64 && RTC_CLASS && CPU_PM
 	help
-	  Provide one-shot suspend diagnostics for the Pixel 7 Pro. Only
-	  explicit privileged requests can exercise a power transition.
-	  Normal suspend-to-idle does not change.
+	  Coordinate memory retention, peripheral power and the last CPU
+	  before PSCI SYSTEM_SUSPEND on the Pixel 7 Pro. Leave suspend-to-idle
+	  unchanged. Optional debugfs diagnostics include a rehearsal that
+	  cancels the transition before entry.
+
+	  Choose Y on this board so a missing prerequisite can block an
+	  unsafe suspend even before modules are loaded.
 
 	  If unsure, say N. The module is called gs201-sleep.
 
