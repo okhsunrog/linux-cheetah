@@ -27,6 +27,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/soc/samsung/gs201-pinctrl.h>
 
 #include "../core.h"
 #include "pinctrl-samsung.h"
@@ -1389,6 +1390,8 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
 	if (drvdata->retention_ctrl && drvdata->retention_ctrl->enable)
 		drvdata->retention_ctrl->enable(drvdata);
 
+	drvdata->snapshot = true;
+	drvdata->restored = false;
 	return 0;
 }
 
@@ -1406,6 +1409,12 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 	struct samsung_pin_bank *bank;
 	int ret;
 	int i;
+
+	if (drvdata->restored) {
+		drvdata->restored = false;
+		return 0;
+	}
+	drvdata->snapshot = false;
 
 	/*
 	 * enable clock before the callback, as we don't want to have to deal
@@ -1462,6 +1471,65 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 
 	return 0;
 }
+
+#ifdef CONFIG_PINCTRL_EXYNOS_ARM64
+/*
+ * GS201 releases pad retention in its platform exit sequence before the
+ * device PM callbacks run. Reuse the late-suspend snapshot, under the
+ * same prepared clock and with the regular EINT restore path. Leave the
+ * always-on controllers and their shared retention controller alone.
+ */
+static struct samsung_pinctrl_drv_data *gs201_pinctrl_snapshot(struct device *dev)
+{
+	struct samsung_pinctrl_drv_data *d;
+
+	if (!dev || !dev->driver || strcmp(dev->driver->name, "samsung-pinctrl") ||
+	    !of_device_is_compatible(dev->of_node, "google,gs201-pinctrl"))
+		return NULL;
+
+	d = dev_get_drvdata(dev);
+	if (!d || d->retention_ctrl || !d->snapshot || !irqs_disabled())
+		return NULL;
+	return d;
+}
+
+int gs201_pinctrl_saved(struct device *dev, const char *name, struct gs201_pin_state *state)
+{
+	struct samsung_pinctrl_drv_data *d = gs201_pinctrl_snapshot(dev);
+	unsigned int i;
+
+	if (!d)
+		return -ENODEV;
+
+	for (i = 0; i < d->nr_banks; i++) {
+		struct samsung_pin_bank *bank = &d->pin_banks[i];
+
+		if (strcmp(bank->name, name) || !bank->type->fld_width[PINCFG_TYPE_CON_PDN])
+			continue;
+		state->func = bank->pm_save[PINCFG_TYPE_FUNC];
+		state->data = bank->pm_save[PINCFG_TYPE_DAT];
+		state->con_pdn = bank->pm_save[PINCFG_TYPE_CON_PDN];
+		state->pud_pdn = bank->pm_save[PINCFG_TYPE_PUD_PDN];
+		return 0;
+	}
+	return -ENOENT;
+}
+EXPORT_SYMBOL_GPL(gs201_pinctrl_saved);
+
+int gs201_pinctrl_restore(struct device *dev)
+{
+	struct samsung_pinctrl_drv_data *d = gs201_pinctrl_snapshot(dev);
+	int ret;
+
+	if (!d)
+		return -ENODEV;
+	ret = samsung_pinctrl_resume(dev);
+	if (!ret)
+		d->restored = true;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gs201_pinctrl_restore);
+#endif
 
 static const struct of_device_id samsung_pinctrl_dt_match[] = {
 #ifdef CONFIG_PINCTRL_EXYNOS_ARM
