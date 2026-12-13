@@ -30,6 +30,11 @@ struct gs201_sleep {
 	struct acpm_handle *acpm;
 	void __iomem *record;
 	struct gs201_gpu *gpu;
+	struct device *pins[5];
+	bool pads_ready;
+	bool vcc_off;
+	u8 ufs_mux;
+	u8 ufs_pdn;
 };
 
 static inline void gs201_mark(struct gs201_sleep *s, u32 step)
@@ -38,6 +43,10 @@ static inline void gs201_mark(struct gs201_sleep *s, u32 step)
 	writel(step, s->record + 4);
 	readl(s->record + 4);
 }
+
+int gs201_pads_init(struct gs201_sleep *s);
+int gs201_pads_check(struct gs201_sleep *s);
+int gs201_pads_restore(struct gs201_sleep *s);
 
 int gs201_wake_init(struct gs201_sleep *s);
 int gs201_wake_check(struct gs201_sleep *s);
