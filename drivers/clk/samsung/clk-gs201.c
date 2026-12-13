@@ -19,6 +19,7 @@
 
 #include "clk.h"
 #include "clk-exynos-arm64.h"
+#include "clk-gs201-hsi0.h"
 #include "clk-pll.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
@@ -4486,6 +4487,12 @@ static int __init gs201_cmu_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 
 	info = of_device_get_match_data(dev);
+	if (info == &hsi0_cmu_info && of_machine_is_compatible("google,gs201-cheetah") &&
+	    of_property_present(dev->of_node, "vdd-supply") &&
+	    of_property_present(dev->of_node, "pll-supply") &&
+	    !of_property_present(dev->of_node, "power-domains"))
+		return gs201_hsi0_probe(pdev, info);
+
 	exynos_arm64_register_cmu(dev, dev->of_node, info);
 
 	return 0;
@@ -4520,10 +4527,12 @@ static const struct of_device_id gs201_cmu_of_match[] = {
 static struct platform_driver gs201_cmu_driver __refdata = {
 	.driver	= {
 		.name = "gs201-cmu",
+		.pm = &gs201_cmu_pm_ops,
 		.of_match_table = gs201_cmu_of_match,
 		.suppress_bind_attrs = true,
 	},
 	.probe = gs201_cmu_probe,
+	.shutdown = gs201_cmu_shutdown,
 };
 
 static int __init gs201_cmu_init(void)

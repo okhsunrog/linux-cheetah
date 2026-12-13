@@ -82,8 +82,8 @@ static bool is_pll_con1_reg(unsigned long off)
  *
  * Set manual control mode for all gate and PLL clocks.
  */
-static void __init exynos_arm64_init_clocks(struct device_node *np,
-					    const struct samsung_cmu_info *cmu)
+void __init exynos_arm64_init_clocks(struct device_node *np,
+				     const struct samsung_cmu_info *cmu)
 {
 	const unsigned long *reg_offs = cmu->clk_regs;
 	size_t reg_offs_len = cmu->nr_clk_regs;

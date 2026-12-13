@@ -30,6 +30,7 @@ obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-exynosautov9.o
 obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-exynosautov920.o
 obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-gs101.o
 obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-gs201.o
+obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-gs201-hsi0.o
 obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-zuma.o
 obj-$(CONFIG_EXYNOS_ARM64_COMMON_CLK)	+= clk-zumapro.o
 obj-$(CONFIG_EXYNOS_ACPM_CLK)		+= clk-acpm.o
