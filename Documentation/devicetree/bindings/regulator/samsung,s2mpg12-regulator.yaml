@@ -16,6 +16,24 @@ description: |
 
   See also Documentation/devicetree/bindings/mfd/samsung,s2mpg12-pmic.yaml.
 
+properties:
+  ldo7m-hsi0:
+    type: object
+    $ref: regulator.yaml#
+    description:
+      LDO7M used as the HSI0 power island supply. Its enable must
+      remain asserted until the HSI0 PMU reports the island off.
+    properties:
+      regulator-initial-mode:
+        const: 3
+    required:
+      - regulator-boot-on
+      - regulator-initial-mode
+    unevaluatedProperties: false
+
+not:
+  required: [ldo7m, ldo7m-hsi0]
+
 patternProperties:
   "^ldo([1-9]|1[0-9]|2[0-8])m$":
     type: object
