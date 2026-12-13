@@ -250,18 +250,31 @@
 };
 
 &acpm_ipc {
-	/*
-	 * Main PMIC, for its RTC (the wake-up timer for suspend tests). The
-	 * driver only reads and writes the RTC and the interrupt masks; the
-	 * rails stay as the bootloader set them. Disabled until proven on
-	 * the phone (SUSPEND-PLAN.md).
-	 */
+	/* Main PMIC. Keep both panel rails up through reset and sleep. */
 	pmic-1 {
 		compatible = "samsung,s2mpg12-pmic";
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
 		google,vgpio2ap-sysreg = <&sysreg_vgpio2ap>;
 		wakeup-source;
 		status = "disabled";
+
+		regulators {
+			ldo27m: ldo27m {
+				regulator-name = "ldo27m";
+				regulator-min-microvolt = <3025000>;
+				regulator-max-microvolt = <3025000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo28m: ldo28m {
+				regulator-name = "ldo28m";
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+		};
 
 		/* No meter channels described: the MFD core leaves the meter out. */
 		power-meter {
@@ -272,16 +285,10 @@
 		};
 	};
 
-	/*
-	 * Sub PMIC, for its LDOs (GNSS first). Only the LDO control
-	 * registers are writable through it, and only rails described
-	 * below can be switched; the rest have no constraints and are left
-	 * as the bootloader set them. No interrupt yet (gpa0-1 on stock).
-	 * Disabled until proven on the phone (GNSS-PLAN.md, G1).
-	 */
+	/* The shared BUCKA supply is managed by firmware. */
 	pmic-2 {
 		compatible = "samsung,s2mpg13-pmic";
-		status = "disabled";
+		status = "okay";
 
 		/* No meter channels described: the MFD core leaves the meter out. */
 		power-meter {
@@ -304,6 +311,13 @@
 		};
 
 		regulators {
+			bucka: bucka {
+				regulator-name = "bucka";
+				regulator-min-microvolt = <1700000>;
+				regulator-max-microvolt = <2100000>;
+				regulator-always-on;
+			};
+
 			/*
 			 * GNSS: L9S_GNSS_CORE, L10S_GNSS_RF, L11S_GNSS_AUX.
 			 * The ranges are stock's, so nothing sets a voltage
@@ -368,7 +382,10 @@
 		reg = <0>;
 		/* high = running; the bootloader leaves it high */
 		reset-gpios = <&gpa7 1 GPIO_ACTIVE_LOW>;
-		/* vddi (S2MPG13 BUCKA), vddd (S2MPG12 LDO28), vci (LDO27): no driver yet */
+		vddi-supply = <&bucka>;
+		vddd-supply = <&ldo28m>;
+		vddd-normal-microvolt = <1125000>;
+		vci-supply = <&ldo27m>;
 		width-mm = <71>;
 		height-mm = <155>;
 	};
@@ -444,16 +461,6 @@
  * are. Everything stays disabled until a bring-up overlay enables it.
  */
 / {
-	/* S2MPG13 BUCKA ("SA"), always on; no S2MPG13 regulator driver yet. */
-	amp_va: regulator-amp-va {
-		compatible = "regulator-fixed";
-		regulator-name = "amp-va";
-		regulator-min-microvolt = <1800000>;
-		regulator-max-microvolt = <1800000>;
-		regulator-always-on;
-		regulator-boot-on;
-	};
-
 	/* The amplifiers' VP pins sit directly on VSYS (stock: V_SYS_DUMMY). */
 	amp_vp: regulator-amp-vp {
 		compatible = "regulator-fixed";
@@ -483,7 +490,7 @@
 		reset-gpios = <&gpp17 1 GPIO_ACTIVE_HIGH>;
 		pinctrl-0 = <&amp_top_irq &amp_top_rst>;
 		pinctrl-names = "default";
-		VA-supply = <&amp_va>;
+		VA-supply = <&bucka>;
 		VP-supply = <&amp_vp>;
 		sound-name-prefix = "Top";
 		cirrus,subsystem-id = "cheetah";
@@ -509,7 +516,7 @@
 		reset-gpios = <&gpp25 2 GPIO_ACTIVE_HIGH>;
 		pinctrl-0 = <&amp_bottom_irq &amp_bottom_rst>;
 		pinctrl-names = "default";
-		VA-supply = <&amp_va>;
+		VA-supply = <&bucka>;
 		VP-supply = <&amp_vp>;
 		sound-name-prefix = "Bottom";
 		cirrus,subsystem-id = "cheetah";
