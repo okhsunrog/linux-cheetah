@@ -7957,6 +7957,15 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 
 	port->port_type = type;
 
+	/*
+	 * device_add() publishes port_type before typec_register_port()
+	 * returns. An early write must not schedule PORT_RESET while
+	 * typec_port is still NULL. tcpm_init() applies the new type and
+	 * schedules the initial reset under the same lock.
+	 */
+	if (!READ_ONCE(port->registered))
+		goto port_unlock;
+
 	if (!port->connected) {
 		tcpm_set_state(port, PORT_RESET, 0);
 	} else if (type == TYPEC_PORT_SNK) {
@@ -8852,7 +8861,7 @@ static enum hrtimer_restart state_machine_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, state_machine_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->state_machine);
 	return HRTIMER_NORESTART;
 }
@@ -8861,7 +8870,7 @@ static enum hrtimer_restart vdm_state_machine_timer_handler(struct hrtimer *time
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, vdm_state_machine_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->vdm_state_machine);
 	return HRTIMER_NORESTART;
 }
@@ -8870,7 +8879,7 @@ static enum hrtimer_restart enable_frs_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, enable_frs_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->enable_frs);
 	return HRTIMER_NORESTART;
 }
@@ -8879,7 +8888,7 @@ static enum hrtimer_restart vdm_discovery_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, vdm_discovery_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->vdm_discovery_work);
 	return HRTIMER_NORESTART;
 }
@@ -8989,9 +8998,9 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 				     port->port_altmode, ALTMODE_DISCOVERY_MAX);
 	typec_port_register_cable_ops(port->port_altmode, ARRAY_SIZE(port->port_altmode),
 				      &tcpm_cable_ops);
-	port->registered = true;
 
 	mutex_lock(&port->lock);
+	WRITE_ONCE(port->registered, true);
 	tcpm_init(port);
 	mutex_unlock(&port->lock);
 
@@ -9013,7 +9022,9 @@ void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
 
-	port->registered = false;
+	mutex_lock(&port->lock);
+	WRITE_ONCE(port->registered, false);
+	mutex_unlock(&port->lock);
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 
