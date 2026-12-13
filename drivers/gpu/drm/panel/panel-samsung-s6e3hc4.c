@@ -105,10 +105,16 @@ struct s6e3hc4 {
 	struct dentry *debugfs;
 };
 
+enum s6e3hc4_supply {
+	S6E3HC4_VDDI,
+	S6E3HC4_VDDD,
+	S6E3HC4_VCI,
+};
+
 static const struct regulator_bulk_data s6e3hc4_supplies[] = {
-	{ .supply = "vddi" },
-	{ .supply = "vddd" },
-	{ .supply = "vci" },
+	[S6E3HC4_VDDI] = { .supply = "vddi" },
+	[S6E3HC4_VDDD] = { .supply = "vddd" },
+	[S6E3HC4_VCI] = { .supply = "vci" },
 };
 
 static const u8 s6e3hc4_wqhd_pps[sizeof(struct drm_dsc_picture_parameter_set)] = {
@@ -998,6 +1004,31 @@ static bool cmdline_names_boe_panel(void)
 	return boe;
 }
 
+/*
+ * Cheetah can boot with the generic 1.2 V setting. Request the HC4
+ * operating point once at handoff, before the first reset. Keep the vote
+ * for the device lifetime, including soft sleep. Old trees have no vote.
+ */
+static int s6e3hc4_set_vddd(struct device *dev, struct s6e3hc4 *ctx)
+{
+	struct device_node *np = dev->of_node;
+	u32 uv;
+	int ret;
+
+	if (!of_property_present(np, "vddd-normal-microvolt"))
+		return 0;
+
+	ret = of_property_read_u32(np, "vddd-normal-microvolt", &uv);
+	if (ret || uv != 1125000 || !of_property_present(np, "vddd-supply"))
+		return dev_err_probe(dev, -EINVAL, "invalid VDDD configuration\n");
+
+	ret = regulator_set_voltage(ctx->supplies[S6E3HC4_VDDD].consumer, uv, uv);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set VDDD to %u uV\n", uv);
+
+	return 0;
+}
+
 static int s6e3hc4_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -1043,6 +1074,10 @@ static int s6e3hc4_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to read reset-gpios\n");
 	handover = !ret;
+
+	ret = s6e3hc4_set_vddd(dev, ctx);
+	if (ret)
+		return ret;
 
 	if (handover) {
 		/* Hold the rails the bootloader turned on. */
