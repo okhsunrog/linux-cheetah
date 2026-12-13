@@ -25,6 +25,8 @@ enum gs201_action {
 	SLEEP_OFF,
 	GPU_SAVE,
 	GPU_CYCLE,
+	CHECK_PADS,
+	TEST_PADS,
 	CHECK_WAKE,
 	TEST_WAKE,
 };
@@ -67,6 +69,15 @@ static int gs201_syscore_suspend(void *data)
 	if (ret)
 		return ret;
 
+	if (last.action >= CHECK_PADS) {
+		ret = gs201_pads_check(s);
+		if (ret)
+			return ret;
+		if (last.action == CHECK_PADS)
+			return -ECANCELED;
+		if (last.action == TEST_PADS)
+			return gs201_pads_restore(s) ?: -ECANCELED;
+	}
 	if (last.action >= CHECK_WAKE) {
 		ret = gs201_wake_check(s);
 		if (ret || last.action == CHECK_WAKE)
@@ -118,6 +129,8 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		   soc.wake.status[0], soc.wake.status[1]);
 	seq_printf(m, "mismatch %#x %#x\ndurations %#x\n",
 		   soc.wake.bad_reg, soc.wake.bad_value, soc.wake.durations);
+	seq_printf(m, "vcc_off %u\nufs_mux %#x\nufs_pdn %#x\n",
+		   soc.vcc_off, soc.ufs_mux, soc.ufs_pdn);
 	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
 		   last.before.mif_down, last.before.early);
 	mutex_unlock(&request_lock);
@@ -149,6 +162,10 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action = GPU_SAVE;
 	else if (sysfs_streq(buf, "gpu-cycle"))
 		action = GPU_CYCLE;
+	else if (sysfs_streq(buf, "pads-check"))
+		action = CHECK_PADS;
+	else if (sysfs_streq(buf, "pads-test"))
+		action = TEST_PADS;
 	else if (sysfs_streq(buf, "wake-check"))
 		action = CHECK_WAKE;
 	else if (sysfs_streq(buf, "wake-test"))
@@ -160,6 +177,10 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		return -EBUSY;
 	memset(&last, 0, sizeof(last));
 	memset(&soc.wake, 0, sizeof(soc.wake));
+	soc.vcc_off = false;
+	soc.ufs_mux = 0;
+	soc.ufs_pdn = 0;
+	soc.pads_ready = false;
 	last.action = action;
 	writel(GS201_SLEEP_MAGIC, soc.record);
 	writel(action, soc.record + 8);
@@ -232,6 +253,9 @@ static int __init gs201_sleep_init(void)
 	if (ret)
 		goto remove;
 	ret = gs201_wake_init(&soc);
+	if (ret)
+		goto remove;
+	ret = gs201_pads_init(&soc);
 	if (ret)
 		goto remove;
 	ret = gs201_gpu_init(&soc);
