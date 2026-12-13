@@ -35,8 +35,15 @@ properties:
   vddd-supply:
     description: Digital core supply (1.125 V)
 
+  vddd-normal-microvolt:
+    description: Digital core voltage requested during normal HC4 operation.
+    const: 1125000
+
   vci-supply:
     description: Analog supply (3.0 V)
+
+dependencies:
+  vddd-normal-microvolt: [vddd-supply]
 
 required:
   - compatible
@@ -50,6 +57,9 @@ if:
 then:
   required:
     - reset-gpios
+else:
+  properties:
+    vddd-normal-microvolt: false
 
 unevaluatedProperties: false
 
@@ -67,6 +77,7 @@ examples:
             reset-gpios = <&gpa7 1 GPIO_ACTIVE_LOW>;
             vddi-supply = <&vddi>;
             vddd-supply = <&vddd>;
+            vddd-normal-microvolt = <1125000>;
             vci-supply = <&vci>;
             width-mm = <71>;
             height-mm = <155>;
