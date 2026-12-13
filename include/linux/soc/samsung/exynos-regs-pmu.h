@@ -863,6 +863,7 @@
 #define GS101_WAKEUP2_INT_EN                    0x3964
 #define GS101_WAKEUP2_INT_TYPE                  0x3968
 #define GS101_WAKEUP2_INT_DIR                   0x396c
+#define GS201_WAKEUP2_STAT                      0x3970
 #define GS101_SYSTEM_CONFIGURATION              0x3a00
 #define GS101_SYSTEM_STATUS                     0x3a04
 #define GS101_SYSTEM_STATES                     0x3a08
