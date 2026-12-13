@@ -60,13 +60,18 @@ MODULE_PARM_DESC(allow_lhbm,
 /*
  * Unprepare puts the panel to sleep (display off, sleep in) but keeps its
  * supplies on and does not hold it in reset. Asserting reset on blank has
- * produced a visible flash. Unlike the vendor OFF path, the next prepare
- * normally skips reset and starts the init sequence with sleep out.
+ * produced a visible flash. Instead pulse reset while the panel is still
+ * asleep at prepare time, before sending DSC and Sleep Out.
  */
 static bool soft_sleep = true;
 module_param(soft_sleep, bool, 0644);
 MODULE_PARM_DESC(soft_sleep,
-		 "Keep power and skip reset after the first native init (default: on)");
+		 "Keep power and release reset during normal sleep (default: on)");
+
+static bool reset_on_wake = true;
+module_param(reset_on_wake, bool, 0644);
+MODULE_PARM_DESC(reset_on_wake,
+		 "Pulse reset before reinitializing after soft sleep (default: on)");
 
 /* Keep the original sequence available for paired wake measurements. */
 static bool single_off = true;
@@ -596,8 +601,13 @@ static int s6e3hc4_prepare(struct drm_panel *panel)
 
 	guard(mutex)(&ctx->lock);
 	if (ctx->soft_asleep) {
-		/* supplies still on and out of reset: wake it with the init sequence */
+		/*
+		 * The panel can retain crushed shadows across Sleep In/Out.
+		 * Reset after the dark interval with supplies already on.
+		 */
 		ctx->soft_asleep = false;
+		if (READ_ONCE(reset_on_wake))
+			s6e3hc4_reset(ctx);
 	} else {
 		ret = regulator_bulk_enable(ARRAY_SIZE(s6e3hc4_supplies), ctx->supplies);
 		if (ret < 0)
@@ -675,9 +685,8 @@ static int s6e3hc4_unprepare(struct drm_panel *panel)
 	/* only prepare() brings it back */
 	ctx->prepared = false;
 	/*
-	 * Sleep in/out can preserve a bootloader panel state that crushes
-	 * shadows even with DQE bypassed. Reset once on the first blank,
-	 * then keep the flash-free sleep path for normal screen off/on.
+	 * Quiesce the inherited state on the first blank. Later clean
+	 * blanks can defer the reset pulse until prepare().
 	 */
 	if (!ctx->inherited && READ_ONCE(soft_sleep) && !dsi_ctx.accum_err) {
 		ctx->soft_asleep = true;
