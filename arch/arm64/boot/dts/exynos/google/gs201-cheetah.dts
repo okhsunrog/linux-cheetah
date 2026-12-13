@@ -8,6 +8,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
+#include <dt-bindings/regulator/samsung,s2mpg12-regulator.h>
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <dt-bindings/usb/pd.h>
 #include "gs201.dtsi"
@@ -257,6 +258,25 @@
 		status = "disabled";
 
 		regulators {
+			/* Retain the bootloader voltage selectors on USB attach. */
+			ldo8m: ldo8m {
+				regulator-name = "ldo8m";
+				regulator-boot-on;
+				regulator-initial-mode = <S2MPG12_LDO_STANDBY>;
+			};
+
+			ldo9m: ldo9m {
+				regulator-name = "ldo9m";
+				regulator-boot-on;
+				regulator-initial-mode = <S2MPG12_LDO_ON>;
+			};
+
+			ldo10m: ldo10m {
+				regulator-name = "ldo10m";
+				regulator-boot-on;
+				regulator-initial-mode = <S2MPG12_LDO_ON>;
+			};
+
 			ldo27m: ldo27m {
 				regulator-name = "ldo27m";
 				regulator-min-microvolt = <3025000>;
@@ -1706,6 +1726,12 @@
 
 &{/soc@0/phy@11200000} {
 	orientation-switch;
+	pll-supply = <&ldo8m>;
+	dvdd-usb20-supply = <&ldo8m>;
+	vdda-usbdp-supply = <&ldo8m>;
+	vddh-usb20-supply = <&ldo9m>;
+	vddh-usbdp-supply = <&ldo9m>;
+	vdd33-usb20-supply = <&ldo10m>;
 
 	port {
 		usbdrd31_phy_orien_switch: endpoint {
@@ -1726,6 +1752,7 @@
 };
 
 &{/soc@0/usb@11210000} {
+	compatible = "google,gs201-dwc3", "snps,dwc3";
 	dr_mode = "otg";
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
