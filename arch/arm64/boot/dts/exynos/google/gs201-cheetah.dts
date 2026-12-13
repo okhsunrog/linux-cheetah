@@ -420,6 +420,26 @@
 	status = "okay";
 };
 
+&spi0_bus {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_INPUT>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
+&spi0_miso {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_INPUT>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
+&spi0_cs_gpio {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_INPUT>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_UP>;
+};
+
+&ts_reset {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
 &spi_0 {
 	pinctrl-0 = <&spi0_bus &spi0_miso &spi0_cs_gpio>;
 	cs-gpios = <&gpp20 3 GPIO_ACTIVE_LOW>;
@@ -557,6 +577,8 @@
 		samsung,pins = "gpp17-1";
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 	};
 };
 
@@ -571,6 +593,8 @@
 		samsung,pins = "gpp25-2";
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 	};
 };
 
@@ -613,6 +637,11 @@
 &usi13 {
 	samsung,mode = <USI_MODE_I2C>;
 	status = "okay";
+};
+
+&hsi2c13_bus {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 };
 
 &hsi2c_13 {
@@ -795,6 +824,10 @@
 	status = "okay";
 };
 
+&hsi2c8_bus {
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
 &hsi2c_8 {
 	clock-frequency = <400000>;
 	status = "okay";
@@ -842,6 +875,11 @@
 	status = "okay";
 };
 
+&hsi2c15_bus {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
 &hsi2c_15 {
 	clock-frequency = <400000>;
 	status = "okay";
@@ -875,6 +913,8 @@
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 	};
 };
 
@@ -976,6 +1016,8 @@
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 	};
 
 	bt_dev_wake: bt-dev-wake-pins {
@@ -983,6 +1025,8 @@
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_DOWN>;
 	};
 };
 
@@ -1048,6 +1092,16 @@
 	samsung,mode = <USI_MODE_SPI>;
 };
 
+&spi5_bus {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
+&spi5_cs_gpio {
+	samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+	samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
+};
+
 &spi_5 {
 	pinctrl-0 = <&spi5_bus &spi5_cs_gpio>;
 	cs-gpios = <&gpp10 3 GPIO_ACTIVE_LOW>;
@@ -1098,6 +1152,8 @@
 		samsung,pins = "gpp4-3";
 		samsung,pin-pud = <GS101_PIN_PULL_NONE>;
 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+		samsung,pin-con-pdn = <GS101_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <GS101_PIN_PULL_NONE>;
 	};
 };
 
