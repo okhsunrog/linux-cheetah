@@ -11,9 +11,18 @@ maintainers:
 
 description: |
   This is part of the device tree bindings for the S2MPG13 Power Management
-  IC (PMIC). Only its 28 LDO regulators are described so far.
+  IC (PMIC). The regulators include 28 LDOs and the shared BUCKA I/O supply.
 
   See also Documentation/devicetree/bindings/mfd/samsung,s2mpg13-pmic.yaml.
+
+properties:
+  bucka:
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Always-on I/O supply shared by the panel and audio amplifiers.
+    required:
+      - regulator-always-on
 
 patternProperties:
   "^ldo([1-9]|1[0-9]|2[0-8])s$":
