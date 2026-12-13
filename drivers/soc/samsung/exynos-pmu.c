@@ -37,6 +37,7 @@ struct exynos_pmu_context {
 	 */
 	raw_spinlock_t cpupm_lock;
 	unsigned long *in_cpuhp;
+	bool gs201;
 	bool sys_insuspend;
 	bool sys_inreboot;
 	int cpuhp_prepare_state;
@@ -232,6 +233,7 @@ EXPORT_SYMBOL_GPL(exynos_get_pmu_regmap_by_phandle);
  */
 #define CPU_INFORM_CLEAR	0
 #define CPU_INFORM_C2		1
+#define CPU_INFORM_CPD		2
 
 /*
  * __gs101_cpu_pmu_ prefix functions are common code shared by CPU PM notifiers
@@ -299,15 +301,16 @@ static int gs101_cpuhp_pmu_online(unsigned int cpu)
 }
 
 /* Common function shared by both CPU hot plug and CPUIdle */
-static int __gs101_cpu_pmu_offline(unsigned int cpu)
+static int __gs101_cpu_pmu_offline(unsigned int cpu, unsigned int hint)
 	__must_hold(&pmu_context->cpupm_lock)
 {
 	unsigned int cpuhint = smp_processor_id();
 	u32 reg, mask;
+	int ret;
 
-	/* set cpu inform hint */
-	regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpuhint),
-		     CPU_INFORM_C2);
+	ret = regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpuhint), hint);
+	if (ret)
+		return ret;
 
 	mask = BIT(cpu);
 	regmap_update_bits(pmu_context->pmuintrgen, GS101_GRP2_INTR_BID_ENABLE,
@@ -328,7 +331,7 @@ static int __gs101_cpu_pmu_offline(unsigned int cpu)
 /* Called from CPU PM notifier (CPUIdle code path) with IRQs disabled */
 static int gs101_cpu_pmu_offline(void)
 {
-	int cpu;
+	int cpu, ret;
 
 	raw_spin_lock(&pmu_context->cpupm_lock);
 	cpu = smp_processor_id();
@@ -344,16 +347,28 @@ static int gs101_cpu_pmu_offline(void)
 		return NOTIFY_OK;
 	}
 
-	__gs101_cpu_pmu_offline(cpu);
+	ret = __gs101_cpu_pmu_offline(cpu, CPU_INFORM_C2);
 	raw_spin_unlock(&pmu_context->cpupm_lock);
 
-	return NOTIFY_OK;
+	return notifier_from_errno(ret);
 }
 
 /* Called from CPU hot plug callback with IRQs enabled */
 static int gs101_cpuhp_pmu_offline(unsigned int cpu)
 {
+	unsigned int hint = CPU_INFORM_C2;
 	unsigned long flags;
+	int ret;
+
+	/*
+	 * GS201 exposes one scheduling cluster in the DT, but the PMU
+	 * controls CPU4/5 and CPU6/7 as two independent power clusters.
+	 * The last CPU leaving each pair requests cluster power-down.
+	 * Keep CPU0's cluster alive to run the system suspend sequence.
+	 */
+	if (pmu_context->gs201 && pm_suspend_target_state == PM_SUSPEND_MEM &&
+	    cpu >= 4 && cpu < 8 && !cpu_online(cpu ^ 1))
+		hint = CPU_INFORM_CPD;
 
 	raw_spin_lock_irqsave(&pmu_context->cpupm_lock, flags);
 	/*
@@ -361,11 +376,22 @@ static int gs101_cpuhp_pmu_offline(unsigned int cpu)
 	 * ACPM the CPU entering hotplug should not enter C2 idle state.
 	 */
 	set_bit(cpu, pmu_context->in_cpuhp);
-	__gs101_cpu_pmu_offline(cpu);
+	ret = __gs101_cpu_pmu_offline(cpu, hint);
+	if (ret)
+		clear_bit(cpu, pmu_context->in_cpuhp);
 
 	raw_spin_unlock_irqrestore(&pmu_context->cpupm_lock, flags);
 
-	return 0;
+	return ret;
+}
+
+/* The prepare callback runs on the control CPU, not on the incoming CPU. */
+static int gs201_cpuhp_clear_hint(unsigned int cpu)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	return regmap_write(pmu_context->pmureg, GS101_CPU_INFORM(cpu), CPU_INFORM_CLEAR);
 }
 
 static int gs101_cpu_pm_notify_callback(struct notifier_block *self,
@@ -475,7 +501,8 @@ static int setup_cpuhp_and_cpuidle(struct device *dev)
 	pmu_context->cpuhp_prepare_state = ret;
 
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "soc/exynos-pmu:online",
-				NULL, gs101_cpuhp_pmu_offline);
+				pmu_context->gs201 ? gs201_cpuhp_clear_hint : NULL,
+				gs101_cpuhp_pmu_offline);
 	if (ret < 0)
 		goto clean_cpuhp_state_prepare;
 
@@ -578,6 +605,7 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 
 	pmu_context->pmureg = regmap;
 	pmu_context->dev = dev;
+	pmu_context->gs201 = of_device_is_compatible(dev->of_node, "google,gs201-pmu");
 
 	if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_regmap_init)
 		pmu_context->pmu_data->pmu_regmap_init(dev, regmap);
