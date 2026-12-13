@@ -295,6 +295,8 @@ struct samsung_pin_ctrl {
 
 /**
  * struct samsung_pinctrl_drv_data: wrapper for holding driver data together.
+ * @snapshot: bank state is available from the current suspend attempt
+ * @restored: bank state already restored before GS201 pad release
  * @node: global list node
  * @virt_base: register base address of the controller; this will be equal
  *             to each bank samsung_pin_bank->pctl_base and used on legacy
@@ -318,6 +320,8 @@ struct samsung_pin_ctrl {
  *	device suspend, see samsung_pinctrl_resume()
  */
 struct samsung_pinctrl_drv_data {
+	bool				snapshot;
+	bool				restored;
 	struct list_head		node;
 	void __iomem			*virt_base;
 	struct device			*dev;
