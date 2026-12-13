@@ -547,6 +547,15 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 		pmu_regmcfg.wr_table = pmu_context->pmu_data->wr_table;
 		pmu_regmcfg.rd_table = pmu_context->pmu_data->rd_table;
 
+		/*
+		 * GS201 shares the GS101 access table. Individual drivers can
+		 * use known live registers, but a debugfs register walk can
+		 * hit an inaccessible offset and terminate the whole system.
+		 * Keep explicit regmap access and suppress speculative reads.
+		 */
+		if (of_device_is_compatible(dev->of_node, "google,gs201-pmu"))
+			pmu_regmcfg.precious_table = pmu_regmcfg.rd_table;
+
 		/* Need physical address for SMC call */
 		regmap = devm_regmap_init(dev, NULL,
 					  (void *)(uintptr_t)res->start,
