@@ -29,6 +29,7 @@ enum gs201_action {
 	TEST_PADS,
 	CHECK_WAKE,
 	TEST_WAKE,
+	CHECK_CONTEXT,
 };
 
 static struct gs201_sleep soc;
@@ -91,10 +92,14 @@ static int gs201_syscore_suspend(void *data)
 		ret = gs201_gpu_down(s);
 		last.gpu_down = !ret;
 	}
-	if (!ret && last.action == TEST_WAKE) {
-		ret = gs201_wake_arm(s);
-		if (!ret)
-			ret = gs201_wake_enter(s);
+	if (!ret && last.action >= TEST_WAKE) {
+		if (last.action == CHECK_CONTEXT) {
+			ret = gs201_context_save(s);
+		} else {
+			ret = gs201_wake_arm(s);
+			if (!ret)
+				ret = gs201_wake_enter(s);
+		}
 		last.reached = readl(s->record + 4);
 		last.undo = gs201_wake_disarm(s, false);
 		if (last.undo)
@@ -131,6 +136,8 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		   soc.wake.bad_reg, soc.wake.bad_value, soc.wake.durations);
 	seq_printf(m, "vcc_off %u\nufs_mux %#x\nufs_pdn %#x\n",
 		   soc.vcc_off, soc.ufs_mux, soc.ufs_pdn);
+	seq_printf(m, "saved %u\nunits %u\nchanged %u\n",
+		   soc.saved, soc.saved_units, soc.changed);
 	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
 		   last.before.mif_down, last.before.early);
 	mutex_unlock(&request_lock);
@@ -166,6 +173,8 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action = CHECK_PADS;
 	else if (sysfs_streq(buf, "pads-test"))
 		action = TEST_PADS;
+	else if (sysfs_streq(buf, "context-check"))
+		action = CHECK_CONTEXT;
 	else if (sysfs_streq(buf, "wake-check"))
 		action = CHECK_WAKE;
 	else if (sysfs_streq(buf, "wake-test"))
@@ -177,6 +186,9 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		return -EBUSY;
 	memset(&last, 0, sizeof(last));
 	memset(&soc.wake, 0, sizeof(soc.wake));
+	soc.saved = 0;
+	soc.changed = 0;
+	soc.saved_units = 0;
 	soc.vcc_off = false;
 	soc.ufs_mux = 0;
 	soc.ufs_pdn = 0;
@@ -253,6 +265,9 @@ static int __init gs201_sleep_init(void)
 	if (ret)
 		goto remove;
 	ret = gs201_wake_init(&soc);
+	if (ret)
+		goto remove;
+	ret = gs201_context_init(&soc);
 	if (ret)
 		goto remove;
 	ret = gs201_pads_init(&soc);
