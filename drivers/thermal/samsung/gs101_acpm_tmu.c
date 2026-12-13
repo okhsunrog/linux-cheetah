@@ -4,7 +4,7 @@
  *
  * On gs101 the TMU belongs to the APM: the kernel asks the ACPM firmware for
  * temperatures over its TMU channel instead of touching the TMU registers.
- * This driver only reads and polls; it programs no thresholds and no
+ * This driver polls the zones. It programs no thresholds and no
  * interrupts, so the firmware's own hardware trips stay as the bootloader
  * left them.
  */
@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 
 /*
@@ -22,9 +23,15 @@
  */
 #define GS101_ACPM_TMU_MAX_SENSORS	7
 
+static unsigned int gs201_pm;
+module_param(gs201_pm, uint, 0444);
+MODULE_PARM_DESC(gs201_pm,
+		 "GS201 deep sleep: 0 poll only, 1 notify ACPM, 2 also re-enable registered zones");
+
 struct gs101_tmu_data {
 	unsigned int acpm_chan;		/* ACPM channel of the TMU service */
 	unsigned int nr_sensors;
+	bool gs201;
 };
 
 struct gs101_tmu;
@@ -37,6 +44,9 @@ struct gs101_tmu_sensor {
 struct gs101_tmu {
 	struct acpm_handle *handle;
 	unsigned int acpm_chan;
+	unsigned long zones;
+	unsigned int pm_mode;
+	bool notified;
 	struct gs101_tmu_sensor sensors[GS101_ACPM_TMU_MAX_SENSORS];
 };
 
@@ -75,6 +85,12 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 	if (!tmu)
 		return -ENOMEM;
 	tmu->acpm_chan = data->acpm_chan;
+	if (data->gs201) {
+		if (gs201_pm > 2)
+			return dev_err_probe(dev, -EINVAL, "invalid gs201_pm mode\n");
+		tmu->pm_mode = gs201_pm;
+	}
+	platform_set_drvdata(pdev, tmu);
 
 	tmu->handle = devm_acpm_get_by_node(dev, dev->parent->of_node);
 	if (IS_ERR(tmu->handle))
@@ -98,6 +114,7 @@ static int gs101_tmu_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(tz),
 					     "sensor %d: no thermal zone\n", i);
 		}
+		tmu->zones |= BIT(i);
 		zones++;
 	}
 
@@ -111,6 +128,7 @@ static const struct gs101_tmu_data gs101_tmu_data = {
 };
 
 static const struct gs101_tmu_data gs201_tmu_data = {
+	.gs201 = true,
 	.acpm_chan = 9,
 	.nr_sensors = 7,
 };
@@ -130,10 +148,69 @@ static const struct of_device_id gs101_tmu_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gs101_tmu_of_match);
 
+/*
+ * One firmware service for all zones. Pair its notifications once per
+ * device, including a suspend aborted by a later driver. Leave the zones
+ * enabled on entry: unlike Android we don't own the hardware trip setup.
+ */
+static int gs101_tmu_resume(struct device *dev)
+{
+	struct gs101_tmu *tmu = dev_get_drvdata(dev);
+	struct acpm_handle *handle = tmu->handle;
+	unsigned int id;
+	int ret, err;
+
+	if (!tmu->notified)
+		return 0;
+
+	tmu->notified = false;
+	ret = handle->ops->tmu.resume(handle, tmu->acpm_chan);
+	if (ret)
+		dev_err(dev, "TMU resume failed: %d\n", ret);
+
+	if (tmu->pm_mode == 2) {
+		for_each_set_bit(id, &tmu->zones, GS101_ACPM_TMU_MAX_SENSORS) {
+			err = handle->ops->tmu.tz_control(handle, tmu->acpm_chan,
+							  id, true);
+			if (err) {
+				dev_err(dev, "TMU zone %u enable failed: %d\n", id, err);
+				if (!ret)
+					ret = err;
+			}
+		}
+	}
+	return ret;
+}
+
+static int gs101_tmu_suspend(struct device *dev)
+{
+	struct gs101_tmu *tmu = dev_get_drvdata(dev);
+	struct acpm_handle *handle = tmu->handle;
+	int ret;
+
+	if (!tmu->pm_mode || !tmu->zones || pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	tmu->notified = true;
+	ret = handle->ops->tmu.suspend(handle, tmu->acpm_chan);
+	if (ret) {
+		/* A timeout can follow a delivered command. PM won't resume us. */
+		dev_err(dev, "TMU suspend failed: %d\n", ret);
+		gs101_tmu_resume(dev);
+	}
+	return ret;
+}
+
+static const struct dev_pm_ops gs101_tmu_pm = {
+	.suspend = gs101_tmu_suspend,
+	.resume = gs101_tmu_resume,
+};
+
 static struct platform_driver gs101_tmu_driver = {
 	.probe = gs101_tmu_probe,
 	.driver = {
 		.name = "gs101-acpm-tmu",
+		.pm = pm_sleep_ptr(&gs101_tmu_pm),
 		.of_match_table = gs101_tmu_of_match,
 	},
 };
