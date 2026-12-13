@@ -17,6 +17,8 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/soc/samsung/exynos-pmu.h>
+#include <linux/soc/samsung/exynos-regs-pmu.h>
 #include <linux/mfd/samsung/core.h>
 #include <linux/mfd/samsung/s2mpg10.h>
 #include <linux/mfd/samsung/s2mpg11.h>
@@ -47,6 +49,7 @@ struct s2mps11_info {
 	int ramp_delay9;
 
 	enum sec_device_type dev_type;
+	bool hsi0_supply;
 
 	/*
 	 * One bit for each S2MPS11/S2MPS13/S2MPS14/S2MPU02/S2MPG12 regulator whether
@@ -2293,13 +2296,36 @@ static int s2mpg12_ldo_enable(struct regulator_dev *rdev)
 				  mask, BIT(__ffs(mask)));
 }
 
+static int s2mpg12_ldo_disable(struct regulator_dev *rdev)
+{
+	struct s2mps11_info *info = rdev_get_drvdata(rdev);
+
+	/* Never let late regulator cleanup cut a running or unclaimed CMU. */
+	if (info->hsi0_supply && rdev_get_id(rdev) == S2MPG12_LDO7) {
+		struct regmap *pmu = exynos_get_pmu_regmap();
+		unsigned int status;
+		int ret;
+
+		if (IS_ERR(pmu))
+			return PTR_ERR(pmu);
+		ret = regmap_read(pmu, GS101_SUBBLK_STATUS(GS101_SUBBBLK_OFFSET_HSI0),
+				  &status);
+		if (ret)
+			return ret;
+		if (status & BIT(0))
+			return -EBUSY;
+	}
+
+	return regulator_disable_regmap(rdev);
+}
+
 static const struct regulator_ops s2mpg12_ldo_ops = {
 	.list_voltage		= regulator_list_voltage_linear,
 	.map_voltage		= regulator_map_voltage_linear,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.set_mode		= s2mpg12_ldo_set_mode,
 	.enable			= s2mpg12_ldo_enable,
-	.disable		= regulator_disable_regmap,
+	.disable		= s2mpg12_ldo_disable,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
 };
@@ -2803,6 +2829,26 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 			rdesc = &s2mpg1x_regulators[i].desc;
 		else
 			rdesc = &regulators[i];
+
+		/*
+		 * Older kernels inherit the running DT on kexec. They have
+		 * no HSI0 supply consumer. A distinct match keeps their
+		 * unused-regulator pass away from this live domain.
+		 */
+		if (s2mps11->dev_type == S2MPG12 && rdesc->id == S2MPG12_LDO7) {
+			struct regulator_desc domain = *rdesc;
+
+			domain.of_match = "ldo7m-hsi0";
+			if (s2mpg_regulator_is_described(&pdev->dev, &domain)) {
+				if (s2mpg_regulator_is_described(&pdev->dev, rdesc))
+					return -EINVAL;
+				rdesc = devm_kmemdup(&pdev->dev, &domain, sizeof(domain),
+						     GFP_KERNEL);
+				if (!rdesc)
+					return -ENOMEM;
+				s2mps11->hsi0_supply = true;
+			}
+		}
 
 		if ((s2mps11->dev_type == S2MPG14 || s2mps11->dev_type == S2MPG15 ||
 		     (s2mps11->dev_type == S2MPG13 && rdesc->id == S2MPG13_BUCKA)) &&
