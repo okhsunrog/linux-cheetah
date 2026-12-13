@@ -2141,6 +2141,13 @@ static const struct regulator_ops s2mpg13_ldo_ops = {
 #define regulator_desc_s2mpg13_ldo_own(_num, _g, _en_mask)			\
 	regulator_desc_s2mpg13_ldo(_num, _g, 64, L##_num##S_CTRL, _en_mask)
 
+/* BUCKA supplies shared I/O. Firmware owns both voltage and mode. */
+static const struct regulator_ops s2mpg13_bucka_ops = {
+	.list_voltage		= regulator_list_voltage_linear,
+	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
+	.is_enabled		= regulator_is_enabled_regmap,
+};
+
 static const struct regulator_desc s2mpg13_regulators[] = {
 	regulator_desc_s2mpg13_ldo(1, 4, 128, LDO_CTRL1, GENMASK(1, 0)),
 	regulator_desc_s2mpg13_ldo_own(2, 5, GENMASK(7, 6)),
@@ -2170,6 +2177,22 @@ static const struct regulator_desc s2mpg13_regulators[] = {
 	regulator_desc_s2mpg13_ldo(26, 4, 128, LDO_CTRL2, GENMASK(1, 0)),
 	regulator_desc_s2mpg13_ldo_own(27, 6, GENMASK(7, 6)),
 	regulator_desc_s2mpg13_ldo_own(28, 7, BIT(7)),
+	{
+		.name		= "bucka",
+		.id		= S2MPG13_BUCKA,
+		.of_match	= of_match_ptr("bucka"),
+		.regulators_node = of_match_ptr("regulators"),
+		.ops		= &s2mpg13_bucka_ops,
+		.type		= REGULATOR_VOLTAGE,
+		.owner		= THIS_MODULE,
+		.min_uV		= 600000,
+		.uV_step	= 12500,
+		.n_voltages	= 256,
+		.vsel_reg	= S2MPG13_PMIC_BUCKA_OUT,
+		.vsel_mask	= GENMASK(7, 0),
+		.enable_reg	= S2MPG13_PMIC_BUCKA_CTRL,
+		.enable_mask	= GENMASK(7, 6),
+	},
 };
 
 /*
@@ -2550,8 +2573,8 @@ static int s2mps11_handle_ext_control(struct s2mps11_info *s2mps11,
 }
 
 /* Leave firmware-owned outputs alone unless the board describes them. */
-static bool s2mpg14_regulator_is_described(struct device *dev,
-					   const struct regulator_desc *desc)
+static bool s2mpg_regulator_is_described(struct device *dev,
+					 const struct regulator_desc *desc)
 {
 	struct device_node *regulators __free(device_node) =
 		of_get_child_by_name(dev->of_node, desc->regulators_node);
@@ -2670,8 +2693,9 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 		else
 			rdesc = &regulators[i];
 
-		if ((s2mps11->dev_type == S2MPG14 || s2mps11->dev_type == S2MPG15) &&
-		    !s2mpg14_regulator_is_described(&pdev->dev, rdesc))
+		if ((s2mps11->dev_type == S2MPG14 || s2mps11->dev_type == S2MPG15 ||
+		     (s2mps11->dev_type == S2MPG13 && rdesc->id == S2MPG13_BUCKA)) &&
+		    !s2mpg_regulator_is_described(&pdev->dev, rdesc))
 			continue;
 
 		regulator = devm_regulator_register(&pdev->dev,
