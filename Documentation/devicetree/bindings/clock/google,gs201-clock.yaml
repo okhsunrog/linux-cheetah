@@ -53,6 +53,12 @@ properties:
   power-domains:
     maxItems: 1
 
+  vdd-supply:
+    description: Digital supply of the HSI0 island.
+
+  pll-supply:
+    description: Analogue supply of the USB PLL shared with the USB PHY.
+
   reg:
     maxItems: 1
 
@@ -129,6 +135,13 @@ allOf:
             - const: dpgtc
             - const: usb31drd
             - const: usbdpdbg
+      dependencies:
+        vdd-supply: [pll-supply]
+        pll-supply: [vdd-supply]
+    else:
+      properties:
+        vdd-supply: false
+        pll-supply: false
 
   - if:
       properties:
