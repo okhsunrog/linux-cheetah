@@ -1202,8 +1202,8 @@ static void pca9468_work(struct work_struct *work)
 	guard(mutex)(&pca->lock);
 
 	if (!pca9468_get_supplies(pca)) {
-		schedule_delayed_work(&pca->work,
-				      msecs_to_jiffies(PCA9468_IDLE_POLL_MS));
+		queue_delayed_work(system_freezable_wq, &pca->work,
+				   msecs_to_jiffies(PCA9468_IDLE_POLL_MS));
 		return;
 	}
 
@@ -1265,7 +1265,7 @@ static void pca9468_work(struct work_struct *work)
 			pca9468_stop(pca, "error");
 		ret = PCA9468_IDLE_POLL_MS;
 	}
-	schedule_delayed_work(&pca->work, msecs_to_jiffies(ret));
+	queue_delayed_work(system_freezable_wq, &pca->work, msecs_to_jiffies(ret));
 }
 
 static void pca9468_src_work(struct work_struct *work)
@@ -1275,7 +1275,7 @@ static void pca9468_src_work(struct work_struct *work)
 
 	if (READ_ONCE(pca->state) != PCA9468_IDLE &&
 	    pca9468_src_online(pca) < PCA9468_SRC_ONLINE_FIXED)
-		mod_delayed_work(system_wq, &pca->work, 0);
+		mod_delayed_work(system_freezable_wq, &pca->work, 0);
 }
 
 static int pca9468_psy_notify(struct notifier_block *nb, unsigned long evt,
@@ -1296,9 +1296,9 @@ static int pca9468_psy_notify(struct notifier_block *nb, unsigned long evt,
 	 */
 	if (READ_ONCE(pca->state) == PCA9468_IDLE &&
 	    (!pca->src || psy == pca->src))
-		mod_delayed_work(system_wq, &pca->work, msecs_to_jiffies(500));
+		mod_delayed_work(system_freezable_wq, &pca->work, msecs_to_jiffies(500));
 	else if (psy == pca->src)
-		schedule_work(&pca->src_work);
+		queue_work(system_freezable_wq, &pca->src_work);
 
 	return NOTIFY_OK;
 }
@@ -1455,10 +1455,23 @@ static int pca9468_probe(struct i2c_client *client)
 	dev_info(dev, "input limit %u mA, top-off %u mA, ADC gain %d %%\n",
 		 pca->iin_max_ua / 1000, pca->iin_topoff_ua / 1000,
 		 pca->adc_gain);
-	schedule_delayed_work(&pca->work, msecs_to_jiffies(2000));
+	queue_delayed_work(system_freezable_wq, &pca->work, msecs_to_jiffies(2000));
 
 	return 0;
 }
+
+static int pca9468_suspend(struct device *dev)
+{
+	struct pca9468_charger *pca = dev_get_drvdata(dev);
+
+	/* Never suspend an active PPS control loop, even on a direct PM request. */
+	guard(mutex)(&pca->lock);
+	if (pca->state != PCA9468_IDLE || pca->main_off)
+		return -EBUSY;
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pca9468_pm, pca9468_suspend, NULL);
 
 static void pca9468_i2c_shutdown(struct i2c_client *client)
 {
@@ -1480,6 +1493,7 @@ static struct i2c_driver pca9468_driver = {
 	.driver = {
 		.name = "pca9468-charger",
 		.of_match_table = pca9468_of_match,
+		.pm = pm_sleep_ptr(&pca9468_pm),
 	},
 	.probe = pca9468_probe,
 	.shutdown = pca9468_i2c_shutdown,

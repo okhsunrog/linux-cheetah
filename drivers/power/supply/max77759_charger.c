@@ -705,7 +705,7 @@ static int max77759_charger_set_property(struct power_supply *psy,
 				chg->limit_start = pval->intval;
 		}
 		/* The guard compares the battery with them now */
-		mod_delayed_work(system_wq, &chg->guard_work, 0);
+		mod_delayed_work(system_freezable_wq, &chg->guard_work, 0);
 		return 0;
 	}
 
@@ -1388,8 +1388,8 @@ err:
 		++chg->psy_work_retry_cnt;
 		dev_dbg(chg->dev, "Retrying %u/%u chg psy_work\n",
 			chg->psy_work_retry_cnt, MAX_NUM_RETRIES);
-		schedule_delayed_work(&chg->psy_work,
-				      msecs_to_jiffies(PSY_WORK_RETRY_DELAY_MS));
+		queue_delayed_work(system_freezable_wq, &chg->psy_work,
+				   msecs_to_jiffies(PSY_WORK_RETRY_DELAY_MS));
 	}
 }
 
@@ -1406,7 +1406,7 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *data)
 	 */
 	if (evt == PSY_EVENT_PROP_CHANGED && READ_ONCE(chg->guard_no_reading) &&
 	    !strcmp(psy->desc->name, guard_psy))
-		mod_delayed_work(system_wq, &chg->guard_work, 0);
+		mod_delayed_work(system_freezable_wq, &chg->guard_work, 0);
 
 	if (!strnstr(psy->desc->name, psy_name, strlen(psy_name)) ||
 	    evt != PSY_EVENT_PROP_CHANGED)
@@ -1416,7 +1416,7 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *data)
 	scoped_guard(mutex, &chg->retry_lock)
 		chg->psy_work_retry_cnt = 0;
 
-	schedule_delayed_work(&chg->psy_work, 0);
+	queue_delayed_work(system_freezable_wq, &chg->psy_work, 0);
 
 	return NOTIFY_OK;
 }
@@ -1801,7 +1801,7 @@ static void guard_work_item(struct work_struct *work)
 	chg->guard_band = band;
 	chg->guard_tier = tier;
 out:
-	schedule_delayed_work(&chg->guard_work, msecs_to_jiffies(next_ms));
+	queue_delayed_work(system_freezable_wq, &chg->guard_work, msecs_to_jiffies(next_ms));
 }
 
 static void max77759_charger_log_state(struct max77759_charger *chg,
@@ -1972,12 +1972,54 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	/* 4926 mAh: the battery in our device tree, if it doesn't say */
 	if (!chg->design_uah)
 		chg->design_uah = 4926000;
-	schedule_delayed_work(&chg->guard_work, 0);
+	queue_delayed_work(system_freezable_wq, &chg->guard_work, 0);
 
 	max77759_charger_log_state(chg, "probed");
 
 	return 0;
 }
+
+/*
+ * A direct PM request can bypass wakeup_count. Do not lose temperature
+ * monitoring with charging enabled, or while another converter owns CHGIN.
+ * The only wired test case is a deliberate user hold with hardware in
+ * buck-only mode. The normal charger wakeup source stays active.
+ */
+static int max77759_charger_suspend(struct device *dev)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+	unsigned int mode;
+	int ret;
+
+	guard(mutex)(&chg->lock);
+	if (chg->bypass || chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
+		return -EBUSY;
+
+	ret = charger_input_valid(chg);
+	if (ret <= 0)
+		return ret;
+	if (!chg->user_hold || !chg->inhibit)
+		return -EBUSY;
+
+	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00, &mode);
+	if (ret)
+		return ret;
+	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode) != MAX77759_CHGR_MODE_BUCK_ON)
+		return -EBUSY;
+	return 0;
+}
+
+static int max77759_charger_resume(struct device *dev)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+
+	/* Re-evaluate the gauge after the bus is back, even after a short sleep. */
+	mod_delayed_work(system_freezable_wq, &chg->guard_work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(max77759_charger_pm, max77759_charger_suspend,
+			       max77759_charger_resume);
 
 static void max77759_charger_shutdown(struct platform_device *pdev)
 {
@@ -1998,6 +2040,7 @@ static struct platform_driver max77759_charger_driver = {
 		.name = "max77759-charger",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.dev_groups = max77759_charger_groups,
+		.pm = pm_sleep_ptr(&max77759_charger_pm),
 	},
 	.probe = max77759_charger_probe,
 	.shutdown = max77759_charger_shutdown,
