@@ -406,6 +406,11 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
 
 	/* set chip related quirks */
 	switch (drvr->bus_if->chip) {
+	case BRCM_CC_4389_CHIP_ID:
+		/* Cheetah 20.101.91 reports the discovery BSS via p2p_dev. */
+		if (!drvr->settings->p2p_enable && !strcmp(drvr->fwver, "01-68777be5"))
+			drvr->chip_quirks |= BIT(BRCMF_FEAT_QUIRK_P2P_DISC_INDEX);
+		break;
 	case BRCM_CC_43236_CHIP_ID:
 		drvr->chip_quirks |= BIT(BRCMF_FEAT_QUIRK_AUTO_AUTH);
 		break;

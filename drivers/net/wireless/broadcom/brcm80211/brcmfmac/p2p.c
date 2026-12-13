@@ -455,11 +455,27 @@ static void brcmf_p2p_print_actframe(bool tx, void *frame, u32 frame_len)
 static int brcmf_p2p_set_firmware(struct brcmf_if *ifp, u8 *p2p_mac)
 {
 	struct brcmf_pub *drvr = ifp->drvr;
+	bool by_index = brcmf_feat_is_quirk_enabled(ifp, BRCMF_FEAT_QUIRK_P2P_DISC_INDEX);
+	u32 apsta = 0;
 	s32 ret = 0;
 
-	brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
-	brcmf_fil_iovar_int_set(ifp, "apsta", 1);
-	brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+	/* A redundant DOWN loses the primary interface's probe request IEs. */
+	if (by_index) {
+		ret = brcmf_fil_iovar_int_get(ifp, "apsta", &apsta);
+		if (ret)
+			return ret;
+	}
+	if (!apsta) {
+		int up;
+
+		ret = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+		if (by_index && ret)
+			return ret;
+		ret = brcmf_fil_iovar_int_set(ifp, "apsta", 1);
+		up = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+		if (by_index && (ret || up))
+			return ret ?: up;
+	}
 
 	/* In case of COB type, firmware has default mac address
 	 * After Initializing firmware, we have to set current mac address to
@@ -2163,6 +2179,44 @@ static int brcmf_p2p_release_p2p_if(struct brcmf_cfg80211_vif *vif)
 	return brcmf_fil_iovar_data_set(ifp, "p2p_ifdel", addr, ETH_ALEN);
 }
 
+/*
+ * Some firmware creates a discovery BSS on the primary interface and
+ * sends no IF_ADD for it. Follow the p2p_disc / p2p_dev sequence used
+ * by wl_cfgp2p_init_discovery(). There is no separate data interface.
+ */
+static int brcmf_p2p_discovery_by_index(struct brcmf_if *primary,
+					struct brcmf_cfg80211_vif *vif, u8 *addr)
+{
+	struct brcmf_pub *drvr = primary->drvr;
+	struct brcmf_if *ifp;
+	u32 idx = 0;
+	int ret;
+
+	ret = brcmf_fil_iovar_int_set(primary, "p2p_disc", 1);
+	if (ret)
+		return ret;
+	ret = brcmf_fil_iovar_int_get(primary, "p2p_dev", &idx);
+	if (ret)
+		goto disable;
+	if (!idx || idx >= BRCMF_MAX_IFS || drvr->iflist[idx]) {
+		ret = -EINVAL;
+		goto disable;
+	}
+
+	ifp = brcmf_add_if(drvr, idx, primary->ifidx, true, "p2p-dev", addr);
+	if (IS_ERR(ifp)) {
+		ret = PTR_ERR(ifp);
+		goto disable;
+	}
+	ifp->vif = vif;
+	vif->ifp = ifp;
+	return 0;
+
+disable:
+	brcmf_fil_iovar_int_set(primary, "p2p_disc", 0);
+	return ret;
+}
+
 /**
  * brcmf_p2p_create_p2pdev() - create a P2P_DEVICE virtual interface.
  *
@@ -2179,7 +2233,7 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 	struct brcmf_if *p2p_ifp;
 	struct brcmf_if *pri_ifp;
 	int err;
-	u32 bsscfgidx;
+	u32 bsscfgidx = 0;
 
 	if (p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
 		return ERR_PTR(-ENOSPC);
@@ -2200,7 +2254,16 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 	}
 
 	brcmf_p2p_generate_bss_mac(p2p, addr);
-	brcmf_p2p_set_firmware(pri_ifp, p2p->dev_addr);
+	err = brcmf_p2p_set_firmware(pri_ifp, p2p->dev_addr);
+
+	if (brcmf_feat_is_quirk_enabled(pri_ifp, BRCMF_FEAT_QUIRK_P2P_DISC_INDEX)) {
+		if (err)
+			goto fail;
+		err = brcmf_p2p_discovery_by_index(pri_ifp, p2p_vif, p2p->dev_addr);
+		if (err)
+			goto fail;
+		goto created;
+	}
 
 	brcmf_cfg80211_arm_vif_event(p2p->cfg, p2p_vif);
 	brcmf_fweh_p2pdev_setup(pri_ifp, true);
@@ -2225,12 +2288,6 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 		goto fail;
 	}
 
-	/* discovery interface created */
-	p2p_ifp = p2p_vif->ifp;
-	p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_vif;
-	memcpy(p2p_ifp->mac_addr, p2p->dev_addr, ETH_ALEN);
-	memcpy(&p2p_vif->wdev.address, p2p->dev_addr, sizeof(p2p->dev_addr));
-
 	/* verify bsscfg index for P2P discovery */
 	err = brcmf_fil_iovar_int_get(pri_ifp, "p2p_dev", &bsscfgidx);
 	if (err < 0) {
@@ -2238,8 +2295,13 @@ static struct wireless_dev *brcmf_p2p_create_p2pdev(struct brcmf_p2p_info *p2p,
 		goto fail;
 	}
 
-	WARN_ON(p2p_ifp->bsscfgidx != bsscfgidx);
+	WARN_ON(p2p_vif->ifp->bsscfgidx != bsscfgidx);
 
+created:
+	p2p_ifp = p2p_vif->ifp;
+	p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_vif;
+	memcpy(p2p_ifp->mac_addr, p2p->dev_addr, ETH_ALEN);
+	memcpy(&p2p_vif->wdev.address, p2p->dev_addr, sizeof(p2p->dev_addr));
 	INIT_WORK(&p2p->afx_hdl.afx_work, brcmf_p2p_afx_handler);
 	init_completion(&p2p->afx_hdl.act_frm_scan);
 	init_completion(&p2p->wait_next_af);
@@ -2393,6 +2455,7 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 	struct brcmf_cfg80211_vif *vif;
 	enum nl80211_iftype iftype;
 	bool wait_for_disable = false;
+	bool wait_for_delete = true;
 	int err;
 
 	brcmf_dbg(TRACE, "delete P2P vif\n");
@@ -2416,6 +2479,10 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 			return 0;
 		brcmf_p2p_cancel_remain_on_channel(vif->ifp);
 		brcmf_p2p_deinit_discovery(p2p);
+		if (brcmf_feat_is_quirk_enabled(vif->ifp, BRCMF_FEAT_QUIRK_P2P_DISC_INDEX)) {
+			clear_bit(BRCMF_P2P_STATUS_ENABLED, &p2p->status);
+			wait_for_delete = false;
+		}
 		break;
 
 	default:
@@ -2434,7 +2501,7 @@ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev)
 		brcmf_vif_clear_mgmt_ies(vif);
 		err = brcmf_p2p_release_p2p_if(vif);
 	}
-	if (!err) {
+	if (!err && wait_for_delete) {
 		/* wait for firmware event */
 		err = brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_DEL,
 						    BRCMF_VIF_EVENT_TIMEOUT);
