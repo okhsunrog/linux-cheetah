@@ -22,6 +22,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 
 /*
@@ -226,6 +227,8 @@ static const struct gs201_pcie_phy_reg gs201_pma_reset_vals[] = {
 struct gs201_pcie_phy {
 	struct device *dev;
 	bool gs101;
+	bool initialized;
+	bool restore_bypass;
 	void __iomem *pma;
 	void __iomem *pcs;
 	void __iomem *rst;
@@ -548,6 +551,7 @@ static int gs201_pcie_phy_init(struct phy *phy)
 	}
 
 	gs201_pcie_phy_pwrdn(gp);
+	gp->initialized = true;
 	gs201_phy_trace(gp, "PHY out of isolation and powered down");
 
 	return 0;
@@ -562,11 +566,54 @@ static int gs201_pcie_phy_exit(struct phy *phy)
 {
 	struct gs201_pcie_phy *gp = phy_get_drvdata(phy);
 
+	gp->initialized = false;
 	gs201_phy_trace(gp, "exit: release clocks (isolation stays off, as stock)");
 	clk_bulk_disable_unprepare(gp->num_clks, gp->clks);
 
 	return 0;
 }
+
+/*
+ * A bound Wi-Fi root complex may still access DBI, even in D3hot.
+ * Only isolate the unused ch1 PHY, after the host has called phy_exit().
+ * Keep the modem PHY and suspend-to-idle under their existing owners.
+ */
+static int gs201_pcie_phy_suspend_noirq(struct device *dev)
+{
+	struct gs201_pcie_phy *gp = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	gp->restore_bypass = false;
+	if (pm_suspend_target_state != PM_SUSPEND_MEM || gp->gs101 ||
+	    gp->pmu_offset != 0x3ec4 || gp->initialized)
+		return 0;
+
+	ret = regmap_read(gp->pmu, gp->pmu_offset, &val);
+	if (ret || !(val & GS201_PMU_PHY_BYPASS))
+		return ret;
+
+	ret = regmap_clear_bits(gp->pmu, gp->pmu_offset, GS201_PMU_PHY_BYPASS);
+	if (!ret)
+		gp->restore_bypass = true;
+	return ret;
+}
+
+static int gs201_pcie_phy_resume_noirq(struct device *dev)
+{
+	struct gs201_pcie_phy *gp = dev_get_drvdata(dev);
+
+	if (!gp->restore_bypass)
+		return 0;
+
+	gp->restore_bypass = false;
+	return regmap_set_bits(gp->pmu, gp->pmu_offset, GS201_PMU_PHY_BYPASS);
+}
+
+static const struct dev_pm_ops gs201_pcie_phy_pm = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(gs201_pcie_phy_suspend_noirq,
+				  gs201_pcie_phy_resume_noirq)
+};
 
 static int gs201_pcie_phy_power_on(struct phy *phy)
 {
@@ -676,6 +723,7 @@ static int gs201_pcie_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(phy))
 		return dev_err_probe(dev, PTR_ERR(phy), "failed to create PHY\n");
 
+	platform_set_drvdata(pdev, gp);
 	phy_set_drvdata(phy, gp);
 
 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
@@ -694,6 +742,7 @@ static struct platform_driver gs201_pcie_phy_driver = {
 	.probe	= gs201_pcie_phy_probe,
 	.driver = {
 		.name		= "gs201-pcie-phy",
+		.pm		= pm_sleep_ptr(&gs201_pcie_phy_pm),
 		.of_match_table	= gs201_pcie_phy_of_match,
 		.suppress_bind_attrs = true,
 	},
