@@ -259,6 +259,12 @@
 
 		regulators {
 			/* Retain the bootloader voltage selectors on USB attach. */
+			ldo7m: ldo7m-hsi0 {
+				regulator-name = "ldo7m";
+				regulator-boot-on;
+				regulator-initial-mode = <S2MPG12_LDO_ON>;
+			};
+
 			ldo8m: ldo8m {
 				regulator-name = "ldo8m";
 				regulator-boot-on;
@@ -1722,6 +1728,11 @@
 			};
 		};
 	};
+};
+
+&cmu_hsi0 {
+	vdd-supply = <&ldo7m>;
+	pll-supply = <&ldo8m>;
 };
 
 &{/soc@0/phy@11200000} {
