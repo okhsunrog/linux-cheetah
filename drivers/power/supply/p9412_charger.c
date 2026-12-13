@@ -4,8 +4,10 @@
  * Google's pantah p9221_charger.h and p9221_chip.c.
  */
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/seq_file.h>
@@ -99,6 +101,11 @@ DEFINE_SHOW_ATTRIBUTE(p9412_snapshot);
  */
 #define P9412_STATUS		0x34
 #define P9412_RX_FAULTS		GENMASK(4, 2) /* OVV, OVC, OVT */
+#define P9412_STARTUP_OVC	1
+#define P9412_OVC		BIT(3)
+#define P9412_INT_CLEAR		0x3a
+#define P9412_CMD		0x4e
+#define P9412_CLEAR_IRQ		BIT(5)
 #define P9412_VOUT_SET		0x6c
 #define P9412_FOD		0x70
 
@@ -108,10 +115,10 @@ static const u8 cheetah_fod_epp[] = {
 	0x8a, 0x33, 0x8d, 0x17, 0x32, 0x11, 0x01, 0x50,
 };
 
-static int p9412_check_epp(struct i2c_client *client)
+static int p9412_check_epp(struct i2c_client *client, bool preparing)
 {
 	u8 data[8], mode, power;
-	unsigned int mv, ma, temp;
+	unsigned int mv, ma, temp, status, irq;
 	int ret;
 
 	if (!of_machine_is_compatible("google,gs201-cheetah") || client->addr != 0x3c)
@@ -163,9 +170,15 @@ static int p9412_check_epp(struct i2c_client *client)
 	ret = p9412_read(client, P9412_STATUS, data, 4);
 	if (ret)
 		return ret;
-	if ((get_unaligned_le16(data) | get_unaligned_le16(data + 2)) & P9412_RX_FAULTS) {
+	status = get_unaligned_le16(data);
+	irq = get_unaligned_le16(data + 2);
+	if ((status | irq) & P9412_RX_FAULTS) {
 		dev_warn_ratelimited(&client->dev, "EPP fault: status=%#06x irq=%#06x\n",
-				     get_unaligned_le16(data), get_unaligned_le16(data + 2));
+				     status, irq);
+		/* Only the explicit pre-load step may acknowledge an old OVC. */
+		if (preparing && ma < 100 && temp < 55 && !(status & P9412_RX_FAULTS) &&
+		    (irq & P9412_RX_FAULTS) == P9412_OVC)
+			return P9412_STARTUP_OVC;
 		return -EIO;
 	}
 
@@ -175,6 +188,47 @@ static int p9412_check_epp(struct i2c_client *client)
 	if (mode != P9412_MODE_EPP) {
 		dev_info_ratelimited(&client->dev, "EPP mode changed to %#x\n", mode);
 		return -EAGAIN;
+	}
+	return 0;
+}
+
+static int p9412_command_idle(struct i2c_client *client)
+{
+	u8 data[2];
+	int ret;
+
+	ret = p9412_read(client, P9412_CMD, data, sizeof(data));
+	if (ret)
+		return ret;
+	return get_unaligned_le16(data) ? -EBUSY : 0;
+}
+
+/* The MDY-10-EP can leave OVC latched during startup. Never mask it or
+ * retry a recurring fault. Require five clean observations before FOD.
+ */
+static int p9412_ack_startup_ovc(struct i2c_client *client)
+{
+	const u8 mask[] = { 0, P9412_INT_CLEAR, P9412_OVC, 0 };
+	const u8 ack[] = { 0, P9412_CMD, P9412_CLEAR_IRQ, 0 };
+	int i, ret;
+
+	ret = p9412_command_idle(client);
+	if (ret)
+		return ret;
+	ret = i2c_master_send(client, mask, sizeof(mask));
+	if (ret != sizeof(mask))
+		return ret < 0 ? ret : -EIO;
+	ret = p9412_command_idle(client);
+	if (ret)
+		return ret;
+	ret = i2c_master_send(client, ack, sizeof(ack));
+	if (ret != sizeof(ack))
+		return ret < 0 ? ret : -EIO;
+	for (i = 0; i < 5; i++) {
+		msleep(100);
+		ret = p9412_check_epp(client, false);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
@@ -194,13 +248,17 @@ static int p9412_verify_fod(struct i2c_client *client)
 static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
 				 const char *buf, size_t count)
 {
+	static DEFINE_MUTEX(prepare_lock);
 	struct i2c_client *client = to_i2c_client(dev);
 	u8 msg[2 + sizeof(cheetah_fod_epp)];
 	int ret;
 
 	if (!sysfs_streq(buf, "1"))
 		return -EINVAL;
-	ret = p9412_check_epp(client);
+	guard(mutex)(&prepare_lock);
+	ret = p9412_check_epp(client, true);
+	if (ret == P9412_STARTUP_OVC)
+		ret = p9412_ack_startup_ovc(client);
 	if (ret)
 		return ret;
 	ret = p9412_verify_fod(client);
@@ -214,7 +272,7 @@ static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *at
 	}
 	if (ret)
 		return ret;
-	ret = p9412_check_epp(client);
+	ret = p9412_check_epp(client, false);
 	if (ret)
 		return ret;
 	return count;
@@ -230,7 +288,7 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 	if (prop != POWER_SUPPLY_PROP_CURRENT_MAX)
 		return -EINVAL;
 
-	ret = p9412_check_epp(client);
+	ret = p9412_check_epp(client, false);
 	if (!ret) {
 		ret = p9412_verify_fod(client);
 		if (ret)
