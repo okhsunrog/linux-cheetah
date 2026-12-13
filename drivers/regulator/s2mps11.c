@@ -2106,7 +2106,9 @@ static const struct regulator_desc s2mpu02_regulators[] = {
  * Most have their enable bit(s) in their own control register, above the
  * voltage selector; LDO1S and LDO23S-LDO26S have a 7-bit selector and are
  * switched from the shared LDO_CTRL1/LDO_CTRL2 registers. Where the enable
- * field is two bits wide it is an operating mode, and "on" is 0b11 (normal).
+ * field is two bits wide, all nonzero modes are enabled. Leave enable_val
+ * unset on both GS201 PMICs so the regmap helper accepts firmware modes
+ * 01 and 10 on read but still uses the full mask (normal) on enable.
  */
 static const struct regulator_ops s2mpg13_ldo_ops = {
 	.list_voltage		= regulator_list_voltage_linear,
@@ -2133,7 +2135,6 @@ static const struct regulator_ops s2mpg13_ldo_ops = {
 	.vsel_mask	= (_nvolt) - 1,						\
 	.enable_reg	= S2MPG13_PMIC_##_en_reg,				\
 	.enable_mask	= _en_mask,						\
-	.enable_val	= _en_mask,						\
 	.enable_time	= S2MPG13_LDO_ENABLE_TIME,				\
 }
 
@@ -2200,7 +2201,7 @@ static const struct regulator_desc s2mpg13_regulators[] = {
  * Bucks are not described. Most LDOs enable from their own control
  * register. LDO7M, LDO11M-LDO13M, LDO15M, LDO17M, LDO19M and LDO22M
  * enable from LDO_CTRL1 or LDO_CTRL2. A two-bit enable field is an
- * operating mode, and "on" is 0b11. Rails with no DT node get no
+ * operating mode as on S2MPG13. Rails with no DT node get no
  * constraints, so the core never switches them.
  */
 static const struct regulator_ops s2mpg12_ldo_ops = {
@@ -2228,7 +2229,6 @@ static const struct regulator_ops s2mpg12_ldo_ops = {
 	.vsel_mask	= (_nvolt) - 1,						\
 	.enable_reg	= S2MPG12_PMIC_##_en,					\
 	.enable_mask	= _en_mask,						\
-	.enable_val	= _en_mask,						\
 	.enable_time	= S2MPG12_LDO_ENABLE_TIME,				\
 }
 
