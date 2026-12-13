@@ -1067,6 +1067,8 @@ struct dwc3_glue_ops {
  * @role_sw: usb_role_switch handle
  * @role_switch_default_mode: default operation mode of controller while
  *			usb role is USB_ROLE_NONE.
+ * @role_switch_pm: the external role switch can wake a stopped controller
+ * @role_pm_held: runtime reference for an attached port or initial detection
  * @usb_psy: pointer to power supply interface.
  * @usb_psy_name: name of the USB power supply
  * @psy_nb: power supply notifier block
@@ -1267,6 +1269,8 @@ struct dwc3 {
 	enum usb_phy_interface	hsphy_mode;
 	struct usb_role_switch	*role_sw;
 	enum usb_dr_mode	role_switch_default_mode;
+	bool			role_switch_pm;
+	bool			role_pm_held;
 
 	struct power_supply	*usb_psy;
 	const char		*usb_psy_name;

@@ -10,6 +10,7 @@
 #include <linux/extcon.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 
 #include "debug.h"
@@ -447,11 +448,38 @@ static int dwc3_drd_notifier(struct notifier_block *nb,
 
 #if IS_ENABLED(CONFIG_USB_ROLE_SWITCH)
 #define ROLE_SWITCH 1
+
+/*
+ * Some ports can signal attach via a separate TCPC with the PHY isolated.
+ * Keep the initial reference until the first role report. In particular,
+ * the rescue gadget must still work if the TCPC driver never probes.
+ * usb_role_switch serializes callbacks, including repeated notifications.
+ */
+static void dwc3_role_pm_put(struct dwc3 *dwc)
+{
+	if (!dwc->role_pm_held)
+		return;
+
+	dwc->role_pm_held = false;
+	pm_runtime_put_autosuspend(dwc->dev);
+}
+
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 				    enum usb_role role)
 {
 	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
 	u32 mode;
+	int ret;
+
+	if (dwc->role_switch_pm && !dwc->role_pm_held) {
+		if (role == USB_ROLE_NONE)
+			return 0;
+
+		ret = pm_runtime_resume_and_get(dwc->dev);
+		if (ret < 0)
+			return ret;
+		dwc->role_pm_held = true;
+	}
 
 	switch (role) {
 	case USB_ROLE_HOST:
@@ -470,6 +498,8 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
+	if (role == USB_ROLE_NONE)
+		dwc3_role_pm_put(dwc);
 	return 0;
 }
 
@@ -478,6 +508,9 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
 	unsigned long flags;
 	enum usb_role role;
+
+	if (dwc->role_switch_pm && !dwc->role_pm_held)
+		return USB_ROLE_NONE;
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	switch (dwc->current_dr_role) {
@@ -505,6 +538,7 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 {
 	struct usb_role_switch_desc dwc3_role_switch = {NULL};
 	u32 mode;
+	int ret;
 
 	dwc->role_switch_default_mode = usb_get_role_switch_default_mode(dwc->dev);
 	if (dwc->role_switch_default_mode == USB_DR_MODE_HOST) {
@@ -512,6 +546,12 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 	} else {
 		dwc->role_switch_default_mode = USB_DR_MODE_PERIPHERAL;
 		mode = DWC3_GCTL_PRTCAP_DEVICE;
+	}
+	if (mode == DWC3_GCTL_PRTCAP_DEVICE &&
+	    of_device_is_compatible(dwc->dev->of_node, "google,gs201-dwc3")) {
+		dwc->role_switch_pm = true;
+		pm_runtime_get_noresume(dwc->dev);
+		dwc->role_pm_held = true;
 	}
 	dwc3_set_mode(dwc, mode);
 
@@ -521,22 +561,34 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 	dwc3_role_switch.driver_data = dwc;
 	dwc3_role_switch.allow_userspace_control = true;
 	dwc->role_sw = usb_role_switch_register(dwc->dev, &dwc3_role_switch);
-	if (IS_ERR(dwc->role_sw))
-		return PTR_ERR(dwc->role_sw);
+	if (IS_ERR(dwc->role_sw)) {
+		ret = PTR_ERR(dwc->role_sw);
+		dwc->role_sw = NULL;
+		goto err_put;
+	}
 
 	if (dwc->dev->of_node) {
 		/* populate connector entry */
-		int ret = devm_of_platform_populate(dwc->dev);
+		ret = devm_of_platform_populate(dwc->dev);
 
 		if (ret) {
 			usb_role_switch_unregister(dwc->role_sw);
 			dwc->role_sw = NULL;
 			dev_err(dwc->dev, "DWC3 platform devices creation failed: %i\n", ret);
-			return ret;
+			goto err_put;
 		}
 	}
 
+	if (dwc->role_switch_pm) {
+		pm_runtime_set_autosuspend_delay(dwc->dev, 250);
+		pm_runtime_allow(dwc->dev);
+	}
 	return 0;
+
+err_put:
+	cancel_work_sync(&dwc->drd_work);
+	dwc3_role_pm_put(dwc);
+	return ret;
 }
 #else
 #define ROLE_SWITCH 0
@@ -605,6 +657,9 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 					   &dwc->edev_nb);
 
 	cancel_work_sync(&dwc->drd_work);
+#if IS_ENABLED(CONFIG_USB_ROLE_SWITCH)
+	dwc3_role_pm_put(dwc);
+#endif
 
 	/* debug user might have changed role, clean based on current role */
 	switch (dwc->current_dr_role) {
