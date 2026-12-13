@@ -51,6 +51,7 @@ struct gs201_sleep {
 	struct device *pins[5];
 	bool pads_ready;
 	bool vcc_off;
+	bool wifi_retained;
 	u8 ufs_mux;
 	u8 ufs_pdn;
 };

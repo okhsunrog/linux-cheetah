@@ -275,6 +275,7 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 	seq_printf(m, "action %d\nresult %d\nreached %#x\ngpu_down %u\n",
 		   last.action, last.rc, last.reached, last.gpu_down);
 	seq_printf(m, "eh_down %u\naoc_checked %u\n", last.eh_down, last.aoc_checked);
+	seq_printf(m, "wifi_retained %u\n", soc.wifi_retained);
 	seq_printf(m, "undo %d\nmask %08x %08x %08x\nstatus %08x %08x\n",
 		   last.undo, soc.wake.eint[0], soc.wake.eint[1], soc.wake.eint[2],
 		   soc.wake.status[0], soc.wake.status[1]);
@@ -390,6 +391,7 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 	soc.noc_enabled = 0;
 	soc.saved_units = 0;
 	soc.vcc_off = false;
+	soc.wifi_retained = false;
 	soc.ufs_mux = 0;
 	soc.ufs_pdn = 0;
 	soc.pads_ready = false;
