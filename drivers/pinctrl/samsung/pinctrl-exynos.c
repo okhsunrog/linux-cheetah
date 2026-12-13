@@ -46,6 +46,7 @@ struct exynos_irq_chip {
 				     struct exynos_irq_chip *irq_chip);
 };
 
+static DEFINE_RAW_SPINLOCK(gs_wake_lock);
 static u32 eint_wake_mask_values[MAX_WAKEUP_REG] = { EXYNOS_EINT_WAKEUP_MASK_DISABLED,
 						     EXYNOS_EINT_WAKEUP_MASK_DISABLED,
 						     EXYNOS_EINT_WAKEUP_MASK_DISABLED};
@@ -481,16 +482,21 @@ static int gs101_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 	u32 bit, wakeup_reg, shift;
 
 	bit = bank->eint_num + irqd->hwirq;
+	if (bit >= MAX_WAKEUP_REG * BITS_PER_U32)
+		return -EINVAL;
 	wakeup_reg = bit / BITS_PER_U32;
 	shift = bit - (wakeup_reg * BITS_PER_U32);
 
-	if (!on)
-		eint_wake_mask_values[wakeup_reg] |= BIT_U32(shift);
-	else
-		eint_wake_mask_values[wakeup_reg] &= ~BIT_U32(shift);
+	/* IRQ descriptor locks do not serialize different pins in one word. */
+	scoped_guard(raw_spinlock_irqsave, &gs_wake_lock) {
+		if (!on)
+			eint_wake_mask_values[wakeup_reg] |= BIT_U32(shift);
+		else
+			eint_wake_mask_values[wakeup_reg] &= ~BIT_U32(shift);
+	}
 
-	dev_info(d->dev, "wake %s for irq %d\n", str_enabled_disabled(on),
-		 irqd->irq);
+	dev_dbg(d->dev, "wake %s for irq %d (PMU bit %u)\n",
+		str_enabled_disabled(on), irqd->irq, bit);
 
 	return 0;
 }
@@ -500,6 +506,7 @@ gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
 				   struct exynos_irq_chip *irq_chip)
 {
 	struct regmap *pmu_regs;
+	u32 masks[MAX_WAKEUP_REG];
 
 	if (!drvdata->retention_ctrl || !drvdata->retention_ctrl->priv) {
 		dev_warn(drvdata->dev,
@@ -508,15 +515,17 @@ gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
 	}
 
 	pmu_regs = drvdata->retention_ctrl->priv;
+	scoped_guard(raw_spinlock_irqsave, &gs_wake_lock)
+		memcpy(masks, eint_wake_mask_values, sizeof(masks));
 
 	dev_dbg(drvdata->dev, "Setting external wakeup interrupt mask:\n");
 
 	for (int i = 0; i < irq_chip->eint_num_wakeup_reg; i++) {
 		dev_dbg(drvdata->dev, "\tWAKEUP_MASK%d[0x%X] value[0x%X]\n",
 			i, irq_chip->eint_wake_mask_reg + i * 4,
-			eint_wake_mask_values[i]);
+			masks[i]);
 		regmap_write(pmu_regs, irq_chip->eint_wake_mask_reg + i * 4,
-			     eint_wake_mask_values[i]);
+			     masks[i]);
 	}
 }
 
@@ -783,7 +792,6 @@ out:
 	chained_irq_exit(chip, desc);
 }
 
-static int eint_num;
 /*
  * exynos_eint_wkup_init() - setup handling of external wakeup interrupts.
  * @d: driver data of samsung pinctrl driver.
@@ -853,8 +861,13 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 			return -ENXIO;
 		}
 
-		bank->eint_num = eint_num;
-		eint_num = eint_num + bank->nr_pins;
+		if (irq_chip == &zumapro_wkup_irq_chip) {
+			/* G4 only uses these numbers for software bookkeeping. */
+			static unsigned int next_bit;
+
+			bank->eint_num = next_bit;
+			next_bit += bank->nr_pins;
+		}
 
 		if (!fwnode_property_present(bank->fwnode, "interrupts")) {
 			bank->eint_type = EINT_TYPE_WKUP_MUX;
