@@ -51,6 +51,7 @@
 
 /* Sanity limit for the channel count read from SRAM. */
 #define ACPM_MAX_CHANS			64
+#define GS201_CHANNEL_QUEUE		1
 
 static bool dump_chans;
 module_param(dump_chans, bool, 0444);
@@ -75,6 +76,7 @@ struct acpm_shmem {
  *
  * @id:			channel ID.
  * @reserved:		unused fields.
+ * @type:		channel memory type on GS201 (queue or buffer).
  * @rx_rear:		rear pointer of APM RX queue (TX for AP).
  * @rx_front:		front pointer of APM RX queue (TX for AP).
  * @rx_base:		base address of APM RX queue (TX for AP).
@@ -89,7 +91,8 @@ struct acpm_shmem {
  */
 struct acpm_chan_shmem {
 	u32 id;
-	u32 reserved[3];
+	u32 reserved[2];
+	u32 type;
 	u32 rx_rear;
 	u32 rx_front;
 	u32 rx_base;
@@ -274,28 +277,29 @@ EXPORT_SYMBOL_GPL(gs201_acpm_sleep_stats);
 int gs201_acpm_check_idle(struct acpm_handle *handle)
 {
 	struct acpm_info *acpm = handle_to_acpm_info(handle);
+	struct acpm_chan *dvfs = &acpm->chans[0];
 	unsigned int i;
+	u32 tx, rx;
 
-	if (!acpm->flexpmu || !acpm->chans[0].usable || !acpm->chans[0].mlen)
+	if (!acpm->flexpmu || !dvfs->usable || dvfs->id)
 		return -ENODATA;
 
 	for (i = 0; i < acpm->num_chans; i++) {
 		struct acpm_chan *chan = &acpm->chans[i];
-		u32 tx, rx;
 
-		if (!chan->usable || !chan->mlen)
+		if (!chan->usable)
 			continue;
 		if (mutex_is_locked(&chan->tx_lock) || mutex_is_locked(&chan->rx_lock) ||
 		    !bitmap_empty(chan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1))
 			return -EBUSY;
-
-		tx = readl(chan->tx.front);
-		rx = readl(chan->rx.front);
-		if (tx != readl(chan->tx.rear) || rx != readl(chan->rx.rear) ||
-		    (!i && tx != rx))
-			return -EBUSY;
 	}
-	return 0;
+
+	/* is_acpm_ipc_flushed() pairs the two FVP_CAL front indices. */
+	tx = readl(dvfs->tx.front);
+	rx = readl(dvfs->rx.front);
+	if (tx >= dvfs->qlen || rx >= dvfs->qlen)
+		return -EIO;
+	return tx == rx ? 0 : -EBUSY;
 }
 EXPORT_SYMBOL_GPL(gs201_acpm_check_idle);
 
@@ -713,13 +717,20 @@ static int acpm_chan_shmem_get_params(struct acpm_chan *achan,
 	achan->id = readl(&chan_shmem->id);
 	achan->qlen = readl(&chan_shmem->qlen);
 
-	tx->base = base + readl(&chan_shmem->rx_base);
-	tx->rear = base + readl(&chan_shmem->rx_rear);
-	tx->front = base + readl(&chan_shmem->rx_front);
-
-	rx->base = base + readl(&chan_shmem->tx_base);
-	rx->rear = base + readl(&chan_shmem->tx_rear);
-	rx->front = base + readl(&chan_shmem->tx_front);
+	if (of_device_is_compatible(achan->acpm->dev->of_node, "google,gs201-acpm-ipc")) {
+		/*
+		 * TYPE_BUFFER channels can have zero index offsets, pointing
+		 * at the protected start of SRAM. They are not FIFOs and this
+		 * driver cannot use them. A bounds check alone is insufficient.
+		 */
+		if (readl(&chan_shmem->type) != GS201_CHANNEL_QUEUE)
+			return -EOPNOTSUPP;
+		if (achan->qlen < 2 || !achan->mlen || !IS_ALIGNED(achan->mlen, 4))
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(offs); i++)
+			if (!offs[i] || !IS_ALIGNED(offs[i], 4))
+				return -EINVAL;
+	}
 
 	dev_dbg(achan->acpm->dev,
 		"chan %u: poll %d mlen %u qlen %u tx %#x/%#x/%#x rx %#x/%#x/%#x\n",
@@ -737,6 +748,14 @@ static int acpm_chan_shmem_get_params(struct acpm_chan *achan,
 	if ((u64)offs[0] + (u64)achan->qlen * achan->mlen > size ||
 	    (u64)offs[3] + (u64)achan->qlen * achan->mlen > size)
 		return -EINVAL;
+
+	/* Use exactly the offsets which passed validation. */
+	tx->base = base + offs[0];
+	tx->rear = base + offs[1];
+	tx->front = base + offs[2];
+	rx->base = base + offs[3];
+	rx->rear = base + offs[4];
+	rx->front = base + offs[5];
 
 	return 0;
 }
@@ -854,6 +873,8 @@ static int acpm_channels_init(struct acpm_info *acpm)
 		 * Skip it rather than failing every other channel.
 		 */
 		ret = acpm_chan_shmem_get_params(achan, chan_shmem);
+		if (ret == -EOPNOTSUPP)
+			continue;
 		if (ret) {
 			acpm_chan_dump(dev, "skipped, queues outside the SRAM: ",
 				       i, chan_shmem);
