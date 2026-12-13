@@ -4,6 +4,7 @@
 //              http://www.samsung.com
 
 #include <dt-bindings/regulator/samsung,s2mpg10-regulator.h>
+#include <dt-bindings/regulator/samsung,s2mpg12-regulator.h>
 #include <linux/bug.h>
 #include <linux/cleanup.h>
 #include <linux/err.h>
@@ -48,7 +49,7 @@ struct s2mps11_info {
 	enum sec_device_type dev_type;
 
 	/*
-	 * One bit for each S2MPS11/S2MPS13/S2MPS14/S2MPU02 regulator whether
+	 * One bit for each S2MPS11/S2MPS13/S2MPS14/S2MPU02/S2MPG12 regulator whether
 	 * the suspend mode was enabled.
 	 */
 	DECLARE_BITMAP(suspend_state, S2MPS_REGULATOR_MAX);
@@ -2249,11 +2250,55 @@ static const struct regulator_desc s2mpg13_regulators[] = {
  * operating mode as on S2MPG13. Rails with no DT node get no
  * constraints, so the core never switches them.
  */
+static unsigned int s2mpg12_ldo_map_mode(unsigned int mode)
+{
+	switch (mode) {
+	case S2MPG12_LDO_STANDBY:
+		return REGULATOR_MODE_STANDBY;
+	case S2MPG12_LDO_ON:
+		return REGULATOR_MODE_NORMAL;
+	default:
+		return REGULATOR_MODE_INVALID;
+	}
+}
+
+/*
+ * The two-bit enable field also selects the operating mode. Cache the
+ * board's selection for the next enable, including when firmware left
+ * a rail running. Programming a mode during probe would turn on an idle
+ * rail. Leave is_enabled testing for any nonzero mode.
+ */
+static int s2mpg12_ldo_set_mode(struct regulator_dev *rdev, unsigned int mode)
+{
+	struct s2mps11_info *info = rdev_get_drvdata(rdev);
+
+	if (mode != REGULATOR_MODE_NORMAL && mode != REGULATOR_MODE_STANDBY)
+		return -EINVAL;
+	if (mode == REGULATOR_MODE_STANDBY && hweight32(rdev->desc->enable_mask) != 2)
+		return -EINVAL;
+
+	assign_bit(rdev_get_id(rdev), info->suspend_state, mode == REGULATOR_MODE_STANDBY);
+	return 0;
+}
+
+static int s2mpg12_ldo_enable(struct regulator_dev *rdev)
+{
+	struct s2mps11_info *info = rdev_get_drvdata(rdev);
+	unsigned int mask = rdev->desc->enable_mask;
+
+	if (!test_bit(rdev_get_id(rdev), info->suspend_state))
+		return regulator_enable_regmap(rdev);
+
+	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
+				  mask, BIT(__ffs(mask)));
+}
+
 static const struct regulator_ops s2mpg12_ldo_ops = {
 	.list_voltage		= regulator_list_voltage_linear,
 	.map_voltage		= regulator_map_voltage_linear,
 	.is_enabled		= regulator_is_enabled_regmap,
-	.enable			= regulator_enable_regmap,
+	.set_mode		= s2mpg12_ldo_set_mode,
+	.enable			= s2mpg12_ldo_enable,
 	.disable		= regulator_disable_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
@@ -2265,6 +2310,7 @@ static const struct regulator_ops s2mpg12_ldo_ops = {
 	.of_match	= of_match_ptr("ldo"#_num"m"),				\
 	.regulators_node = of_match_ptr("regulators"),				\
 	.ops		= &s2mpg12_ldo_ops,					\
+	.of_map_mode	= s2mpg12_ldo_map_mode,					\
 	.type		= REGULATOR_VOLTAGE,					\
 	.owner		= THIS_MODULE,						\
 	.min_uV		= S2MPG12_LDO_MIN_G##_g,				\
