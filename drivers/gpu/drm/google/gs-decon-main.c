@@ -65,6 +65,7 @@
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -2522,6 +2523,30 @@ static const struct of_device_id gs_decon_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gs_decon_of_match);
 
+/* The bootloader pipeline has no independent save/restore for live scanout. */
+static int gs_decon_prepare_sleep(struct device *dev)
+{
+	struct gs_decon *dc = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool idle;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !of_machine_is_compatible("google,gs201-cheetah"))
+		return 0;
+	if (!dc || dc->soc != &gs201_decon_data || !READ_ONCE(dc->panel_asleep))
+		return -EBUSY;
+
+	spin_lock_irqsave(&dc->lock, flags);
+	idle = !dc->active && READ_ONCE(dc->trigger_masked) &&
+	       !dc->in_flight && !dc->flip_pending;
+	spin_unlock_irqrestore(&dc->lock, flags);
+	return idle ? 0 : -EBUSY;
+}
+
+static const struct dev_pm_ops gs_decon_pm = {
+	.prepare = gs_decon_prepare_sleep,
+};
+
 static struct platform_driver gs_decon_platform_driver = {
 	.probe = gs_decon_probe,
 	.remove = gs_decon_remove,
@@ -2529,6 +2554,7 @@ static struct platform_driver gs_decon_platform_driver = {
 	.driver = {
 		.name = "gs-decon",
 		.of_match_table = gs_decon_of_match,
+		.pm = pm_sleep_ptr(&gs_decon_pm),
 		.dev_groups = gs_decon_groups,
 		.suppress_bind_attrs = true,
 	},
