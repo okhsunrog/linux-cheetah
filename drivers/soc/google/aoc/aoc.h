@@ -219,6 +219,7 @@ struct aoc_prvdata {
 	struct iommu_entry *iommu;
 	bool iommu_configured;
 	bool iommu_config_persistent;
+	bool suspend_vote;
 };
 
 struct aoc_module_parameters {
