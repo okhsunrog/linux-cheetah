@@ -1,0 +1,10 @@
+What:		/sys/bus/platform/devices/*display-controller/panel_asleep
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only. 1 once the display controller has put the panel
+		to sleep, 0 otherwise. A blanked framebuffer alone does not
+		count as sleep. This is the driver's cached state, not a
+		hardware power measurement. poll(2) with POLLPRI notifies
+		listeners of changes. Read again from offset 0 after a
+		notification. Events can coalesce.

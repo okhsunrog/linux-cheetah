@@ -1391,7 +1391,8 @@ static void gs_decon_screen_off(struct gs_decon *dc)
 		dev_err(dc->dev, "panel sleep failed: %d\n", ret);
 		return;
 	}
-	dc->panel_asleep = true;
+	WRITE_ONCE(dc->panel_asleep, true);
+	sysfs_notify(&dc->dev->kobj, NULL, "panel_asleep");
 	dev_dbg(dc->dev, "panel asleep\n");
 }
 
@@ -1455,7 +1456,8 @@ static void gs_decon_screen_on(struct gs_decon *dc, bool every_te)
 			dc->wake = WAKE_NEXT;
 			spin_unlock_irqrestore(&dc->lock, flags);
 		}
-		dc->panel_asleep = false;
+		WRITE_ONCE(dc->panel_asleep, false);
+		sysfs_notify(&dc->dev->kobj, NULL, "panel_asleep");
 		dev_dbg(dc->dev, "panel awake\n");
 	}
 }
@@ -2039,6 +2041,16 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 
 /* sysfs */
 
+/* A sleeping poller needs no MMIO, timer or vblank while the panel is on. */
+static ssize_t panel_asleep_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct gs_decon *dc = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dc->panel_asleep));
+}
+static DEVICE_ATTR_RO(panel_asleep);
+
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
@@ -2097,6 +2109,7 @@ static DEVICE_ATTR_RO(stats);
 
 static struct attribute *gs_decon_attrs[] = {
 	&dev_attr_stats.attr,
+	&dev_attr_panel_asleep.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(gs_decon);
