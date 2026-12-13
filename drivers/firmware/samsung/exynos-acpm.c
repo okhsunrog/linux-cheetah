@@ -10,10 +10,12 @@
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
 #include <linux/container_of.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/find.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
+#include <linux/firmware/samsung/gs201-acpm.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
@@ -27,11 +29,13 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 
 #include "exynos-acpm.h"
 #include "exynos-acpm-dvfs.h"
+#include "exynos-acpm-flexpmu.h"
 #include "exynos-acpm-pmic.h"
 #include "exynos-acpm-tmu.h"
 
@@ -179,6 +183,7 @@ struct acpm_chan {
  * struct acpm_info - driver's private data.
  * @shmem:	pointer to the SRAM configuration data.
  * @sram_base:	base address of SRAM.
+ * @flexpmu:	offset of the optional GS201 power statistics buffer.
  * @sram_size:	size of SRAM.
  * @chans:	pointer to the ACPM channel parameters retrieved from SRAM.
  * @dev:	pointer to the exynos-acpm device.
@@ -189,6 +194,7 @@ struct acpm_info {
 	struct acpm_shmem __iomem *shmem;
 	void __iomem *sram_base;
 	resource_size_t sram_size;
+	u32 flexpmu;
 	struct acpm_chan *chans;
 	struct device *dev;
 	struct acpm_handle handle;
@@ -207,6 +213,130 @@ struct acpm_match_data {
 
 #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
 #define handle_to_acpm_info(h) container_of(h, struct acpm_info, handle)
+
+/*
+ * The first two words of the GS201 initdata are the plugin directory.
+ * Leave channel discovery independent of this optional debug facility.
+ */
+static int gs201_flexpmu_offset(struct acpm_info *acpm, u32 *offset)
+{
+	u32 table = readl(&acpm->shmem->reserved[0]);
+	u32 count = readl(&acpm->shmem->reserved[1]);
+
+	return gs201_find_flexpmu(acpm->sram_base, acpm->sram_size, table, count, offset);
+}
+
+/* Google acpm_flexpmu_dbg.c data line IDs. SLEEP and SICD are distinct. */
+#define FLEXPMU_FLAGS		10
+#define FLEXPMU_MIF_ALWAYS_ON	21
+#define FLEXPMU_AP_SLEEP	22
+#define FLEXPMU_MIF_SLEEP	23
+
+static u32 flexpmu_data(void __iomem *buffer, u32 id, u32 word)
+{
+	return readl(buffer + id * FLEXPMU_LINE_SIZE + 8 + word * sizeof(u32));
+}
+
+/* No IPC, sleeping locks or allocations in the syscore path. */
+int gs201_acpm_sleep_stats(struct acpm_handle *handle, struct gs201_sleep_stats *stats)
+{
+	struct acpm_info *acpm = handle_to_acpm_info(handle);
+	void __iomem *base;
+	u32 offset;
+	int ret;
+
+	if (!acpm->flexpmu)
+		return -ENODATA;
+
+	ret = gs201_flexpmu_offset(acpm, &offset);
+	if (ret)
+		return ret;
+	if (offset != acpm->flexpmu)
+		return -ESTALE;
+
+	base = acpm->sram_base + offset;
+	stats->soc_down = flexpmu_data(base, FLEXPMU_AP_SLEEP, 1);
+	stats->early = flexpmu_data(base, FLEXPMU_AP_SLEEP, 0);
+	stats->mif_down = flexpmu_data(base, FLEXPMU_MIF_SLEEP, 1);
+	stats->mif_requests = FIELD_GET(GENMASK(23, 16), flexpmu_data(base, FLEXPMU_FLAGS, 1));
+	stats->mif_always_on = flexpmu_data(base, FLEXPMU_MIF_ALWAYS_ON, 1);
+	if (stats->soc_down != flexpmu_data(base, FLEXPMU_AP_SLEEP, 1))
+		return -EAGAIN;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gs201_acpm_sleep_stats);
+
+/*
+ * Last CPU, IRQs off. Do not wait for a task which may be frozen.
+ * Match the firmware flush check for the paired channel zero rings.
+ */
+int gs201_acpm_check_idle(struct acpm_handle *handle)
+{
+	struct acpm_info *acpm = handle_to_acpm_info(handle);
+	unsigned int i;
+
+	if (!acpm->flexpmu || !acpm->chans[0].usable || !acpm->chans[0].mlen)
+		return -ENODATA;
+
+	for (i = 0; i < acpm->num_chans; i++) {
+		struct acpm_chan *chan = &acpm->chans[i];
+		u32 tx, rx;
+
+		if (!chan->usable || !chan->mlen)
+			continue;
+		if (mutex_is_locked(&chan->tx_lock) || mutex_is_locked(&chan->rx_lock) ||
+		    !bitmap_empty(chan->bitmap_seqnum, ACPM_SEQNUM_MAX - 1))
+			return -EBUSY;
+
+		tx = readl(chan->tx.front);
+		rx = readl(chan->rx.front);
+		if (tx != readl(chan->tx.rear) || rx != readl(chan->rx.rear) ||
+		    (!i && tx != rx))
+			return -EBUSY;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gs201_acpm_check_idle);
+
+static int gs201_flexpmu_show(struct seq_file *m, void *unused)
+{
+	struct acpm_info *acpm = m->private;
+	struct gs201_sleep_stats stats;
+	int ret;
+
+	ret = gs201_acpm_sleep_stats(&acpm->handle, &stats);
+	if (ret)
+		return ret;
+
+	seq_printf(m, "sleep_soc_down %u\nsleep_mif_down %u\nsleep_early %u\n",
+		   stats.soc_down, stats.mif_down, stats.early);
+	seq_printf(m, "mif_requests %#x\nmif_always_on %u\n",
+		   stats.mif_requests, stats.mif_always_on);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs201_flexpmu);
+
+static void gs201_flexpmu_remove(void *data)
+{
+	debugfs_remove(data);
+}
+
+static void gs201_flexpmu_init(struct acpm_info *acpm)
+{
+	struct dentry *entry;
+	int ret;
+
+	ret = gs201_flexpmu_offset(acpm, &acpm->flexpmu);
+	if (ret) {
+		dev_warn(acpm->dev, "FlexPMU stats unavailable: %d\n", ret);
+		return;
+	}
+
+	entry = debugfs_create_file("gs201_flexpmu", 0400, NULL, acpm, &gs201_flexpmu_fops);
+	if (!IS_ERR_OR_NULL(entry))
+		devm_add_action_or_reset(acpm->dev, gs201_flexpmu_remove, entry);
+}
 
 /**
  * acpm_get_saved_rx() - get the response if it was already saved.
@@ -601,7 +731,7 @@ static int acpm_chan_shmem_get_params(struct acpm_chan *achan,
 
 	/* Every queue, and the messages in it, must lie inside the SRAM. */
 	for (i = 0; i < ARRAY_SIZE(offs); i++)
-		if (offs[i] >= size)
+		if (offs[i] >= size || sizeof(u32) > size - offs[i])
 			return -EINVAL;
 
 	if ((u64)offs[0] + (u64)achan->qlen * achan->mlen > size ||
@@ -823,6 +953,9 @@ static int acpm_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL,
 				     "Failed to get match data.\n");
 
+	if (match_data->initdata_base > size ||
+	    sizeof(*acpm->shmem) > size - match_data->initdata_base)
+		return -EINVAL;
 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
 	acpm->dev = dev;
 
@@ -837,6 +970,8 @@ static int acpm_probe(struct platform_device *pdev)
 	acpm->handle.ops = &exynos_acpm_driver_ops;
 
 	platform_set_drvdata(pdev, acpm);
+	if (of_device_is_compatible(dev->of_node, "google,gs201-acpm-ipc"))
+		gs201_flexpmu_init(acpm);
 
 	acpm_clk_pdev = platform_device_register_data(dev,
 						match_data->acpm_clk_dev_name,
