@@ -1374,6 +1374,12 @@ static inline void exynos_ufs_priv_init(struct ufs_hba *hba,
 	hba->quirks = ufs->drv_data->quirks;
 }
 
+#define SMC_CMD_SMU		\
+	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
+			   ARM_SMCCC_OWNER_SIP, 0x1850)
+#define SMU_EMBEDDED			0
+#define SMU_INIT			0
+
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 
 /*
@@ -1418,14 +1424,9 @@ struct fmp_sg_entry {
 #define SMC_CMD_FMP_SECURITY	\
 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
 			   ARM_SMCCC_OWNER_SIP, 0x1810)
-#define SMC_CMD_SMU		\
-	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
-			   ARM_SMCCC_OWNER_SIP, 0x1850)
 #define SMC_CMD_FMP_SMU_RESUME	\
 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64, \
 			   ARM_SMCCC_OWNER_SIP, 0x1860)
-#define SMU_EMBEDDED			0
-#define SMU_INIT			0
 #define CFG_DESCTYPE_3			3
 
 static void exynos_ufs_fmp_init(struct ufs_hba *hba, struct exynos_ufs *ufs)
@@ -1897,9 +1898,60 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	return 0;
 }
 
+/*
+ * SYS_SLEEP can reset SYSREG_HSI2 and the UFS SMU. The UFS master is
+ * DMA-coherent, so re-establish shareability before the first request.
+ * An ordinary link restart retains this state.
+ */
+static int gs201_ufs_resume(struct exynos_ufs *ufs)
+{
+	struct ufs_hba *hba = ufs->hba;
+	struct arm_smccc_res res;
+	u32 val;
+	int ret;
+
+	if (!ufs->sysreg || !ufshcd_is_link_off(hba))
+		return 0;
+
+	ret = regmap_read(ufs->sysreg, ufs->iocc_offset, &val);
+	if (ret)
+		return ret;
+	if ((val & ufs->iocc_mask) == ufs->iocc_val)
+		return 0;
+
+	ret = exynos_ufs_shareability(ufs);
+	if (ret)
+		return ret;
+	ret = regmap_read(ufs->sysreg, ufs->iocc_offset, &val);
+	if (ret)
+		return ret;
+	if ((val & ufs->iocc_mask) != ufs->iocc_val) {
+		dev_err(hba->dev, "failed to restore UFS IO coherency\n");
+		return -EIO;
+	}
+
+	/*
+	 * The crypto path owns FMP and its descriptor format. For a plain
+	 * host, firmware set up the SMU at boot. Request a fresh setup
+	 * without switching to the extended FMP PRDT.
+	 */
+	if (!(hba->caps & UFSHCD_CAP_CRYPTO)) {
+		arm_smccc_smc(SMC_CMD_SMU, SMU_INIT, SMU_EMBEDDED, 0,
+			      0, 0, 0, 0, &res);
+		if (res.a0) {
+			dev_err(hba->dev, "UFS SMU re-init failed: %ld\n", (long)res.a0);
+			return -EIO;
+		}
+	}
+
+	dev_dbg(hba->dev, "restored HSI2 storage context\n");
+	return 0;
+}
+
 static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	int ret;
 
 	if (!ufshcd_is_link_active(hba)) {
 		/*
@@ -1912,7 +1964,18 @@ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		 * "sleep" state exists so the default is really written again.
 		 */
 		pinctrl_pm_select_default_state(hba->dev);
-		phy_power_on(ufs->phy);
+		ret = phy_power_on(ufs->phy);
+		if (ret)
+			return ret;
+	}
+
+	if (ufs->drv_data->resume) {
+		ret = ufs->drv_data->resume(ufs);
+		if (ret) {
+			if (!ufshcd_is_link_active(hba))
+				phy_power_off(ufs->phy);
+			return ret;
+		}
 	}
 
 	exynos_ufs_config_smu(ufs);
@@ -2576,6 +2639,7 @@ static const struct exynos_ufs_drv_data gs201_ufs_drvs = {
 	.post_link		= gs101_ufs_post_link,
 	.pre_pwr_change		= gs101_ufs_pre_pwr_change,
 	.suspend		= gs101_ufs_suspend,
+	.resume			= gs201_ufs_resume,
 };
 
 /*
