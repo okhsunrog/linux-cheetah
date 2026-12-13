@@ -86,6 +86,17 @@ config GS201_BCL
 	  To compile this driver as a module, choose M here: the module
 	  will be called gs201-bcl.
 
+config GS201_SLEEP
+	tristate "Google Tensor G2 Cheetah platform sleep diagnostics"
+	depends on ARCH_EXYNOS && ARM64 && EXYNOS_PMU
+	depends on EXYNOS_ACPM_PROTOCOL && SUSPEND && DEBUG_FS
+	help
+	  Provide one-shot suspend diagnostics for the Pixel 7 Pro. Only
+	  explicit privileged requests can exercise a power transition.
+	  Normal suspend-to-idle does not change.
+
+	  If unsure, say N. The module is called gs201-sleep.
+
 config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
