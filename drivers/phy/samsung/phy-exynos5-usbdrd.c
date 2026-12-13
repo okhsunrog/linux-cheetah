@@ -485,6 +485,7 @@ struct exynos5_usbdrd_phy_drvdata {
 	int n_core_clks;
 	const char * const *regulator_names;
 	int n_regulators;
+	bool ordered_supplies;
 	u32 pmu_offset_usbdrd0_phy;
 	u32 pmu_offset_usbdrd0_phy_ss;
 	u32 pmu_offset_usbdrd1_phy;
@@ -506,12 +507,14 @@ struct exynos5_usbdrd_phy_drvdata {
  * @extrefclk: frequency select settings when using 'separate
  *	       reference clocks' for SS and HS operations
  * @regulators: regulators for phy
+ * @supply_votes: GS201 regulator votes held across transitions, owned by UTMI
  * @sw: TypeC orientation switch handle
  * @orientation: TypeC connector orientation - normal or flipped; the last
  *		 one reported while connected, i.e. what the SS lanes are (or
  *		 will be) programmed for
  * @orientation_known: TypeC has reported an orientation at least once
  * @attached: TypeC reported a connection (orientation other than none)
+ * @parked: cache Type-C changes until UTMI init can safely access the PHY
  * @pipe3_initialized: gs101 PIPE3 phy is initialized (and not isolated)
  * @vbus_node: entry in the list of PHYs whose VBUS valid follows TypeC
  */
@@ -534,11 +537,13 @@ struct exynos5_usbdrd_phy {
 	} phys[EXYNOS5_DRDPHYS_NUM];
 	u32 extrefclk;
 	struct regulator_bulk_data *regulators;
+	unsigned long supply_votes;
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
 	bool orientation_known;
 	bool attached;
+	bool parked;
 	bool pipe3_initialized;
 	struct list_head vbus_node;
 };
@@ -1704,8 +1709,11 @@ static int exynos850_usbdrd_phy_init(struct phy *phy)
 
 	/* UTMI or PIPE3 specific init */
 	ret = 0;
-	scoped_guard(mutex, &phy_drd->phy_mutex)
+	scoped_guard(mutex, &phy_drd->phy_mutex) {
 		ret = inst->phy_cfg->phy_init(phy_drd);
+		if (!ret && inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
+			phy_drd->parked = false;
+	}
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
@@ -1725,6 +1733,10 @@ static int exynos850_usbdrd_phy_exit(struct phy *phy)
 		return ret;
 
 	guard(mutex)(&phy_drd->phy_mutex);
+
+	/* No more asynchronous writes after analogue shutdown starts. */
+	if (phy_drd->drv_data->ordered_supplies && inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
+		phy_drd->parked = true;
 
 	/* Set PHY clock and control HS PHY */
 	reg = readl(regs_base + EXYNOS850_DRD_UTMI);
@@ -1891,6 +1903,68 @@ static int exynos5_usbdrd_gs201_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 	return 0;
 }
 
+/*
+ * The USB 2 and PIPE3 PHYs share analogue supplies. DWC3 initializes UTMI
+ * first and releases it last. Bulk enable is parallel, whereas GS201 needs
+ * the 0.85 V group before 1.8 V and 3 V. Keep a vote on a failed disable
+ * so a retry never adds a second reference.
+ */
+static int gs201_check_isolation(struct phy_usb_instance *inst, bool isolated)
+{
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(inst->reg_pmu, inst->pmu_offset, &val);
+	if (ret)
+		return ret;
+
+	return (val & EXYNOS4_PHY_ENABLE) == (isolated ? 0 : EXYNOS4_PHY_ENABLE) ? 0 : -EIO;
+}
+
+static void gs201_supplies_off(struct exynos5_usbdrd_phy *phy_drd)
+{
+	struct regulator_bulk_data *s = phy_drd->regulators;
+	int i, ret;
+
+	/* A failed PMU transaction must leave the supplies on. */
+	for (unsigned int port = 0; port < ARRAY_SIZE(phy_drd->phys); port++) {
+		ret = gs201_check_isolation(&phy_drd->phys[port], true);
+		if (ret) {
+			dev_err(phy_drd->dev, "PHY %u isolation unconfirmed: %d\n", port, ret);
+			return;
+		}
+	}
+
+	for (i = 0; i < phy_drd->drv_data->n_regulators; i++) {
+		if (!(phy_drd->supply_votes & BIT(i)))
+			continue;
+		ret = regulator_disable(s[i].consumer);
+		if (ret) {
+			dev_err(phy_drd->dev, "failed to release %s: %d\n", s[i].supply, ret);
+			continue;
+		}
+		phy_drd->supply_votes &= ~BIT(i);
+	}
+}
+
+static int gs201_supplies_on(struct exynos5_usbdrd_phy *phy_drd)
+{
+	struct regulator_bulk_data *s = phy_drd->regulators;
+	int i, ret;
+
+	for (i = 0; i < phy_drd->drv_data->n_regulators; i++) {
+		if (phy_drd->supply_votes & BIT(i))
+			continue;
+		ret = regulator_enable(s[i].consumer);
+		if (ret) {
+			gs201_supplies_off(phy_drd);
+			return ret;
+		}
+		phy_drd->supply_votes |= BIT(i);
+	}
+	return 0;
+}
+
 static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
 {
 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
@@ -1899,8 +1973,11 @@ static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
 
 	if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI) {
 		/* Power-on PHY ... */
-		ret = regulator_bulk_enable(phy_drd->drv_data->n_regulators,
-					    phy_drd->regulators);
+		if (phy_drd->drv_data->ordered_supplies)
+			ret = gs201_supplies_on(phy_drd);
+		else
+			ret = regulator_bulk_enable(phy_drd->drv_data->n_regulators,
+						    phy_drd->regulators);
 		if (ret) {
 			dev_err(phy_drd->dev,
 				"Failed to enable PHY regulator(s)\n");
@@ -1913,12 +1990,20 @@ static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
 	 */
 	exynos5_usbdrd_phy_isol(inst, false);
 
-	ret = exynos850_usbdrd_phy_init(phy);
+	ret = 0;
+	if (phy_drd->drv_data->ordered_supplies)
+		ret = gs201_check_isolation(inst, false);
+	if (!ret)
+		ret = exynos850_usbdrd_phy_init(phy);
 	if (ret) {
 		exynos5_usbdrd_phy_isol(inst, true);
-		if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI)
-			regulator_bulk_disable(phy_drd->drv_data->n_regulators,
-					       phy_drd->regulators);
+		if (inst->phy_cfg->id == EXYNOS5_DRDPHY_UTMI) {
+			if (phy_drd->drv_data->ordered_supplies)
+				gs201_supplies_off(phy_drd);
+			else
+				regulator_bulk_disable(phy_drd->drv_data->n_regulators,
+						       phy_drd->regulators);
+		}
 	}
 
 	return ret;
@@ -1943,6 +2028,11 @@ static int exynos5_usbdrd_gs101_phy_exit(struct phy *phy)
 
 	if (inst->phy_cfg->id != EXYNOS5_DRDPHY_UTMI)
 		return 0;
+
+	if (phy_drd->drv_data->ordered_supplies) {
+		gs201_supplies_off(phy_drd);
+		return 0;
+	}
 
 	return regulator_bulk_disable(phy_drd->drv_data->n_regulators,
 				      phy_drd->regulators);
@@ -2027,12 +2117,6 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 	struct exynos5_usbdrd_phy *phy_drd = typec_switch_get_drvdata(sw);
 	int ret;
 
-	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
-	if (ret) {
-		dev_err(phy_drd->dev, "Failed to enable PHY clocks(s)\n");
-		return ret;
-	}
-
 	scoped_guard(mutex, &phy_drd->phy_mutex) {
 		bool reinit_pipe3 = false;
 
@@ -2069,6 +2153,20 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 			phy_drd->orientation = orientation;
 		}
 
+		/*
+		 * TCPM sets orientation before it asks the controller to
+		 * resume. UTMI init replays VBUS and PIPE3 init uses the
+		 * saved lane assignment. Even the CMU can be off here.
+		 */
+		phy_drd->attached = orientation != TYPEC_ORIENTATION_NONE;
+		phy_drd->orientation_known = true;
+		if (phy_drd->parked)
+			return 0;
+
+		ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
+		if (ret)
+			return ret;
+
 		if (reinit_pipe3) {
 			const struct exynos5_usbdrd_phy_config *cfg =
 				phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg;
@@ -2080,25 +2178,25 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 					 ret);
 		}
 
-		phy_drd->attached = orientation != TYPEC_ORIENTATION_NONE;
-		phy_drd->orientation_known = true;
 		exynos850_usbdrd_set_vbus_valid(phy_drd);
+		clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 	}
-
-	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 
 	return 0;
 }
 
 static void exynos5_usbdrd_vbus_apply(struct exynos5_usbdrd_phy *phy_drd)
 {
+	guard(mutex)(&phy_drd->phy_mutex);
+	if (phy_drd->parked)
+		return;
+
 	if (clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks)) {
 		dev_err(phy_drd->dev, "Failed to enable PHY clocks(s)\n");
 		return;
 	}
 
-	scoped_guard(mutex, &phy_drd->phy_mutex)
-		exynos850_usbdrd_set_vbus_valid(phy_drd);
+	exynos850_usbdrd_set_vbus_valid(phy_drd);
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
 }
@@ -3333,6 +3431,12 @@ static const struct exynos5_usbdrd_phy_drvdata gs101_usbd31rd_phy = {
 	.n_regulators			= ARRAY_SIZE(gs101_regulator_names),
 };
 
+static const char * const gs201_regulator_names[] = {
+	"pll", "dvdd-usb20", "vdda-usbdp",	/* L8M */
+	"vddh-usb20", "vddh-usbdp",		/* L9M */
+	"vdd33-usb20",				/* L10M */
+};
+
 static const struct exynos5_usbdrd_phy_drvdata gs201_usbd31rd_phy = {
 	.phy_cfg			= phy_cfg_gs201,
 	.phy_tunes			= gs201_tunes,
@@ -3343,8 +3447,9 @@ static const struct exynos5_usbdrd_phy_drvdata gs201_usbd31rd_phy = {
 	.n_clks				= ARRAY_SIZE(gs101_clk_names),
 	.core_clk_names			= exynos5_core_clk_names,
 	.n_core_clks			= ARRAY_SIZE(exynos5_core_clk_names),
-	.regulator_names		= gs101_regulator_names,
-	.n_regulators			= ARRAY_SIZE(gs101_regulator_names),
+	.regulator_names		= gs201_regulator_names,
+	.n_regulators			= ARRAY_SIZE(gs201_regulator_names),
+	.ordered_supplies		= true,
 };
 
 static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
@@ -3492,6 +3597,7 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
+	phy_drd->parked = drv_data->ordered_supplies;
 	ret = exynos5_usbdrd_setup_notifiers(phy_drd);
 	if (ret)
 		return ret;
