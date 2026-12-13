@@ -1813,6 +1813,23 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 }
 
 /*
+ * After kexec a previous kernel may have left the link clocked by PIPE3.
+ * UTMI init puts the PMA into low power. Unless PIPE3 is initialized again
+ * (e.g. a high-speed only DT), DWC3 then has no clock for EP0 commands.
+ * Start on the suspend clock. PIPE3 init selects the PMA clock again.
+ */
+static int exynos5_usbdrd_gs201_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
+{
+	void __iomem *clkrst = phy_drd->reg_phy + EXYNOS850_DRD_CLKRST;
+	u32 reg = readl(clkrst);
+
+	if (!phy_drd->pipe3_initialized && (reg & CLKRST_LINK_PCLK_SEL))
+		writel(reg & ~CLKRST_LINK_PCLK_SEL, clkrst);
+
+	return exynos850_usbdrd_utmi_init(phy_drd);
+}
+
+/*
  * Put the link back on the PIPE3 override that UTMI init sets up, with the
  * PMA held in reset and the link's PIPE clock from the suspend clock, as
  * for a USB 2 only controller.
@@ -3128,7 +3145,7 @@ static const struct exynos5_usbdrd_phy_config phy_cfg_gs201[] = {
 	{
 		.id		= EXYNOS5_DRDPHY_UTMI,
 		.phy_isol	= exynos5_usbdrd_phy_isol,
-		.phy_init	= exynos850_usbdrd_utmi_init,
+		.phy_init	= exynos5_usbdrd_gs201_utmi_init,
 	},
 	{
 		.id		= EXYNOS5_DRDPHY_PIPE3,
