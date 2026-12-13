@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Pixel 7 Pro system sleep. PSCI remains the platform suspend provider.
- * Bind the controlled diagnostic request to the task executing pm_suspend,
- * never to a future suspend or a persistent mem_sleep setting.
+ * Sleepable work runs in device PM. Only the last CPU manipulates the PMU,
+ * after all devices are down. A diagnostic request belongs to its caller.
  */
 #define pr_fmt(fmt) "gs201-sleep: " fmt
 #include <linux/cpu.h>
@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
+#include <linux/pm_domain.h>
 #include <linux/rtc.h>
 #include <linux/seq_file.h>
 #include <linux/soc/samsung/exynos-pmu.h>
@@ -37,6 +38,7 @@ enum gs201_action {
 	TEST_RAILS,
 	REHEARSE,
 	SLEEP_ONCE,
+	SYSTEM_SLEEP,
 };
 
 static struct gs201_sleep soc;
@@ -152,15 +154,10 @@ static void gs201_syscore_resume(void *data)
  * off. This callback must unwind its own failures, including a deliberate
  * rejection before PSCI. The core only resumes successful callbacks.
  */
-static int gs201_syscore_suspend(void *data)
+static int gs201_suspend_last_cpu(void *data)
 {
 	struct gs201_sleep *s = data;
 	int ret;
-
-	if (pm_suspend_target_state != PM_SUSPEND_MEM)
-		return 0;
-	if (READ_ONCE(owner) != current)
-		return -EPERM;
 
 	gs201_mark(s, 1);
 	if (smp_processor_id() || num_online_cpus() != 1)
@@ -226,7 +223,7 @@ static int gs201_syscore_suspend(void *data)
 	if (!ret && last.action >= REHEARSE)
 		ret = gs201_acpm_check_idle(s->acpm);
 
-	if (!ret && last.action == SLEEP_ONCE) {
+	if (!ret && last.action >= SLEEP_ONCE) {
 		last.reached = 0x701;
 		gs201_mark(s, last.reached);
 		WRITE_ONCE(armed, true);
@@ -256,6 +253,24 @@ restore_domains:
 		last.reached = readl(s->record + 4);
 	domains_resume(s);
 	return ret ?: -ECANCELED;
+}
+
+static int gs201_syscore_suspend(void *data)
+{
+	int ret;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	if (READ_ONCE(owner) != current)
+		return -EPERM;
+
+	ret = gs201_suspend_last_cpu(data);
+	if (ret) {
+		last.rc = ret;
+		if (!last.reached)
+			last.reached = readl(soc.record + 4);
+	}
+	return ret;
 }
 
 static const struct syscore_ops gs201_ops = {
@@ -330,6 +345,103 @@ static int gs201_alarm_check(void)
 	return ret;
 }
 
+static int gs201_begin(enum gs201_action action)
+{
+	if (!mutex_trylock(&request_lock))
+		return -EBUSY;
+	if (faulted) {
+		mutex_unlock(&request_lock);
+		return -EIO;
+	}
+	if (action == SLEEP_ONCE && (!allow_platform_sleep || !rehearsed)) {
+		mutex_unlock(&request_lock);
+		return -EPERM;
+	}
+	rehearsed = false;
+	memset(&last, 0, sizeof(last));
+	memset(&soc.rails, 0, sizeof(soc.rails));
+	memset(&soc.wake, 0, sizeof(soc.wake));
+	soc.saved = 0;
+	soc.changed = 0;
+	soc.bus_enabled = 0;
+	soc.noc_enabled = 0;
+	soc.saved_units = 0;
+	soc.vcc_off = false;
+	soc.wifi_retained = false;
+	soc.ufs_mux = 0;
+	soc.ufs_pdn = 0;
+	soc.pads_ready = false;
+	last.action = action;
+	writel(GS201_SLEEP_MAGIC, soc.record);
+	writel(action, soc.record + 8);
+	gs201_mark(&soc, 0);
+	return 0;
+}
+
+static int gs201_finish(int ret)
+{
+	enum gs201_action action = last.action;
+
+	last.rail_rc = gs201_rails_finish(&soc);
+	if (last.rail_rc || last.undo) {
+		faulted = true;
+		ret = last.rail_rc ?: last.undo;
+	}
+	if (action == REHEARSE && ret == -EBUSY && !last.collapsed &&
+	    last.resumed && last.last_cpu && !faulted)
+		rehearsed = true;
+	if (action >= SLEEP_ONCE && !ret && (!last.resumed || !last.collapsed))
+		ret = -EAGAIN;
+	last.rc = ret;
+	if (!last.reached)
+		last.reached = readl(soc.record + 4);
+	pr_info("action %u, result %d, reached %#x, last step %#x\n",
+		action, ret, last.reached, readl(soc.record + 4));
+	gs201_mark(&soc, 0xff);
+	mutex_unlock(&request_lock);
+	return ret;
+}
+
+/*
+ * In the generic PM notifier the target state is not known yet. At device
+ * prepare time it is known, PMIC IPC can sleep and no device is suspended.
+ * The PM core calls complete even if another device aborts the transition.
+ * A debugfs request has already acquired the transaction before pm_suspend.
+ */
+static int gs201_system_prepare(struct device *dev)
+{
+	int ret;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM || READ_ONCE(owner) == current)
+		return 0;
+
+	ret = gs201_begin(SYSTEM_SLEEP);
+	if (ret)
+		return ret;
+	ret = gs201_rails_prepare(&soc, true);
+	if (ret)
+		return gs201_finish(ret);
+
+	WRITE_ONCE(owner, current);
+	return 0;
+}
+
+static void gs201_system_complete(struct device *dev)
+{
+	if (READ_ONCE(owner) != current || last.action != SYSTEM_SLEEP)
+		return;
+
+	WRITE_ONCE(owner, NULL);
+	gs201_finish(last.rc);
+}
+
+static struct dev_pm_domain gs201_sleep_pm = {
+	.ops = {
+		.prepare = gs201_system_prepare,
+		.complete = gs201_system_complete,
+	},
+};
+
 static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t count,
 			     loff_t *ppos)
 {
@@ -371,34 +483,9 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 	else
 		return -EINVAL;
 
-	if (!mutex_trylock(&request_lock))
-		return -EBUSY;
-	if (faulted) {
-		mutex_unlock(&request_lock);
-		return -EIO;
-	}
-	if (action == SLEEP_ONCE && (!allow_platform_sleep || !rehearsed)) {
-		mutex_unlock(&request_lock);
-		return -EPERM;
-	}
-	rehearsed = false;
-	memset(&last, 0, sizeof(last));
-	memset(&soc.rails, 0, sizeof(soc.rails));
-	memset(&soc.wake, 0, sizeof(soc.wake));
-	soc.saved = 0;
-	soc.changed = 0;
-	soc.bus_enabled = 0;
-	soc.noc_enabled = 0;
-	soc.saved_units = 0;
-	soc.vcc_off = false;
-	soc.wifi_retained = false;
-	soc.ufs_mux = 0;
-	soc.ufs_pdn = 0;
-	soc.pads_ready = false;
-	last.action = action;
-	writel(GS201_SLEEP_MAGIC, soc.record);
-	writel(action, soc.record + 8);
-	gs201_mark(&soc, 0);
+	ret = gs201_begin(action);
+	if (ret)
+		return ret;
 	ret = action >= REHEARSE ? gs201_alarm_check() : 0;
 	if (!ret && action >= CHECK_RAILS)
 		ret = gs201_rails_prepare(&soc, action != CHECK_RAILS);
@@ -407,23 +494,7 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		ret = pm_suspend(PM_SUSPEND_MEM);
 		WRITE_ONCE(owner, NULL);
 	}
-	last.rail_rc = gs201_rails_finish(&soc);
-	if (last.rail_rc || last.undo) {
-		faulted = true;
-		ret = last.rail_rc ?: last.undo;
-	}
-	if (action == REHEARSE && ret == -EBUSY && !last.collapsed &&
-	    last.resumed && last.last_cpu && !faulted)
-		rehearsed = true;
-	if (action == SLEEP_ONCE && !ret && (!last.resumed || !last.collapsed))
-		ret = -EAGAIN;
-	last.rc = ret;
-	if (!last.reached)
-		last.reached = readl(soc.record + 4);
-	pr_info("action %u, result %d, reached %#x, last step %#x\n",
-		action, ret, last.reached, readl(soc.record + 4));
-	gs201_mark(&soc, 0xff);
-	mutex_unlock(&request_lock);
+	ret = gs201_finish(ret);
 	if (ret)
 		return ret;
 	return count;
@@ -458,13 +529,11 @@ static int gs201_record_init(struct gs201_sleep *s)
 	return 0;
 }
 
-static int __init gs201_sleep_init(void)
+static int __init gs201_sleep_setup(void)
 {
 	struct device_node *np __free(device_node) = NULL;
 	int ret;
 
-	if (!of_machine_is_compatible("google,gs201-cheetah"))
-		return -ENODEV;
 	soc.pmu = exynos_get_pmu_regmap();
 	if (IS_ERR(soc.pmu))
 		return PTR_ERR(soc.pmu);
@@ -502,29 +571,48 @@ static int __init gs201_sleep_init(void)
 	ret = cpu_pm_register_notifier(&cpu_pm_nb);
 	if (ret)
 		goto remove;
-	register_syscore(&gs201_core);
+	dev_pm_domain_set(soc.dev, &gs201_sleep_pm);
 	control = debugfs_create_file("gs201_sleep", 0600, NULL, NULL, &gs201_fops);
-	if (IS_ERR(control)) {
-		ret = PTR_ERR(control);
-		unregister_syscore(&gs201_core);
-		cpu_pm_unregister_notifier(&cpu_pm_nb);
-		goto remove;
-	}
+	if (IS_ERR(control))
+		pr_warn("sleep diagnostics unavailable: %ld\n", PTR_ERR(control));
 	return 0;
 remove:
 	root_device_unregister(soc.dev);
 	return ret;
 }
 
+static int __init gs201_sleep_init(void)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah"))
+		return -ENODEV;
+
+	/*
+	 * Keep the last-CPU veto installed on a built-in setup failure. PSCI
+	 * advertises SYSTEM_SUSPEND even if board support is incomplete.
+	 */
+	register_syscore(&gs201_core);
+	ret = gs201_sleep_setup();
+	if (ret) {
+		pr_err("platform sleep disabled: %d\n", ret);
+#ifdef MODULE
+		unregister_syscore(&gs201_core);
+#endif
+	}
+	return ret;
+}
+
 static void __exit gs201_sleep_exit(void)
 {
 	debugfs_remove(control);
+	dev_pm_domain_set(soc.dev, NULL);
 	unregister_syscore(&gs201_core);
 	cpu_pm_unregister_notifier(&cpu_pm_nb);
 	root_device_unregister(soc.dev);
 }
 
-module_init(gs201_sleep_init);
+late_initcall_sync(gs201_sleep_init);
 module_exit(gs201_sleep_exit);
 MODULE_DESCRIPTION("Cheetah GS201 system suspend coordinator");
 MODULE_LICENSE("GPL");
