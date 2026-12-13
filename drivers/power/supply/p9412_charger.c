@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Renesas P9412 receiver diagnostics. Register layout and units from
+ * Renesas P9412 receiver diagnostics and EPP calibration. Register layout and units from
  * Google's pantah p9221_charger.h and p9221_chip.c.
  */
 #include <linux/debugfs.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/power_supply.h>
 #include <linux/seq_file.h>
 #include <linux/unaligned.h>
 
@@ -90,6 +92,148 @@ static int p9412_snapshot_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(p9412_snapshot);
+/*
+ * Bring-up on cheetah only. We have observed this EPP operating point on
+ * the MDY-10-EP. Reject the initial 5 W contract and the interval where
+ * negotiation has finished but the rectifier is still coming up.
+ */
+#define P9412_STATUS		0x34
+#define P9412_RX_FAULTS		GENMASK(4, 2) /* OVV, OVC, OVT */
+#define P9412_VOUT_SET		0x6c
+#define P9412_FOD		0x70
+
+/* Stock cheetah CP4A p9412@3c/fod_epp, also logged by Android at probe. */
+static const u8 cheetah_fod_epp[] = {
+	0xad, 0x54, 0x83, 0x7a, 0x89, 0x44, 0x87, 0x46,
+	0x8a, 0x33, 0x8d, 0x17, 0x32, 0x11, 0x01, 0x50,
+};
+
+static int p9412_check_epp(struct i2c_client *client)
+{
+	u8 data[8], mode, power;
+	unsigned int mv, ma, temp;
+	int ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah") || client->addr != 0x3c)
+		return -ENODEV;
+
+	ret = p9412_read(client, P9412_CHIP_ID, data, 2);
+	if (ret)
+		return ret;
+	if (get_unaligned_le16(data) != P9412_EXPECTED_ID)
+		return -ENODEV;
+
+	ret = p9412_read(client, P9412_MODE, &mode, 1);
+	if (ret)
+		return ret;
+	if (mode != P9412_MODE_EPP)
+		return -EAGAIN;
+
+	ret = p9412_read(client, P9412_EPP_NEG_POWER, &power, 1);
+	if (ret)
+		return ret;
+	if (power != 20) /* 500 mW units */
+		return -EAGAIN;
+
+	ret = p9412_read(client, P9412_VOUT_SET, data, 2);
+	if (ret)
+		return ret;
+	if (get_unaligned_le16(data) <= 550) /* Google uses BPP FOD through 5.5 V */
+		return -EAGAIN;
+
+	ret = p9412_read(client, P9412_VRECT, data, sizeof(data));
+	if (ret)
+		return ret;
+	mv = get_unaligned_le16(data + 2);
+	ma = get_unaligned_le16(data + 4);
+	temp = get_unaligned_le16(data + 6);
+	if (mv < 9000 || mv > 10500 || ma > 400 || !temp || temp >= 60)
+		return -ERANGE;
+
+	ret = p9412_read(client, P9412_STATUS, data, 4);
+	if (ret)
+		return ret;
+	if ((get_unaligned_le16(data) | get_unaligned_le16(data + 2)) & P9412_RX_FAULTS)
+		return -EIO;
+
+	ret = p9412_read(client, P9412_MODE, &mode, 1);
+	if (ret)
+		return ret;
+	return mode == P9412_MODE_EPP ? 0 : -EAGAIN;
+}
+
+static int p9412_verify_fod(struct i2c_client *client)
+{
+	u8 data[sizeof(cheetah_fod_epp)];
+	int ret;
+
+	ret = p9412_read(client, P9412_FOD, data, sizeof(data));
+	if (ret)
+		return ret;
+	return memcmp(data, cheetah_fod_epp, sizeof(data)) ? -ENODATA : 0;
+}
+
+/* Explicit, one-shot calibration. Reading telemetry never writes a register. */
+static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	u8 msg[2 + sizeof(cheetah_fod_epp)];
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	ret = p9412_check_epp(client);
+	if (ret)
+		return ret;
+	ret = p9412_verify_fod(client);
+	if (ret == -ENODATA) {
+		put_unaligned_be16(P9412_FOD, msg);
+		memcpy(msg + 2, cheetah_fod_epp, sizeof(cheetah_fod_epp));
+		ret = i2c_master_send(client, msg, sizeof(msg));
+		if (ret != sizeof(msg))
+			return ret < 0 ? ret : -EIO;
+		ret = p9412_verify_fod(client);
+	}
+	if (ret)
+		return ret;
+	ret = p9412_check_epp(client);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR_WO(prepare_epp);
+
+static int p9412_get_property(struct power_supply *psy, enum power_supply_property prop,
+			      union power_supply_propval *val)
+{
+	struct i2c_client *client = power_supply_get_drvdata(psy);
+	int ret;
+
+	if (prop != POWER_SUPPLY_PROP_CURRENT_MAX)
+		return -EINVAL;
+
+	ret = p9412_check_epp(client);
+	if (!ret)
+		ret = p9412_verify_fod(client);
+
+	/* A receiver with no field normally NACKs. Only allow a verified load. */
+	val->intval = ret ? 0 : 250000;
+	return 0;
+}
+
+static const enum power_supply_property p9412_props[] = {
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+
+static const struct power_supply_desc p9412_desc = {
+	.name = "p9412-wireless",
+	.type = POWER_SUPPLY_TYPE_WIRELESS,
+	.properties = p9412_props,
+	.num_properties = ARRAY_SIZE(p9412_props),
+	.get_property = p9412_get_property,
+};
+
 
 static void p9412_remove_debugfs(void *data)
 {
@@ -99,13 +243,16 @@ static void p9412_remove_debugfs(void *data)
 static int p9412_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	struct power_supply_config cfg = { .drv_data = client };
+	struct power_supply *psy;
+	int ret;
 	struct dentry *file;
 	const char *name;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EOPNOTSUPP;
 
-	/* Off the pad the receiver may not ACK. Defer all I/O until read. */
+	/* Off the pad the receiver may not ACK. Do not require an ACK at probe. */
 	name = devm_kasprintf(dev, GFP_KERNEL, "p9412-%s", dev_name(dev));
 	if (!name)
 		return -ENOMEM;
@@ -114,7 +261,20 @@ static int p9412_probe(struct i2c_client *client)
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 
-	return devm_add_action_or_reset(dev, p9412_remove_debugfs, file);
+	ret = devm_add_action_or_reset(dev, p9412_remove_debugfs, file);
+	if (ret)
+		return ret;
+
+	psy = devm_power_supply_register(dev, &p9412_desc, &cfg);
+	if (IS_ERR(psy))
+		return PTR_ERR(psy);
+
+	return device_create_file(dev, &dev_attr_prepare_epp);
+}
+
+static void p9412_remove(struct i2c_client *client)
+{
+	device_remove_file(&client->dev, &dev_attr_prepare_epp);
 }
 
 static const struct of_device_id p9412_of_match[] = {
@@ -135,9 +295,10 @@ static struct i2c_driver p9412_driver = {
 		.of_match_table = p9412_of_match,
 	},
 	.probe = p9412_probe,
+	.remove = p9412_remove,
 	.id_table = p9412_ids,
 };
 module_i2c_driver(p9412_driver);
 
-MODULE_DESCRIPTION("Renesas P9412 wireless receiver diagnostics");
+MODULE_DESCRIPTION("Renesas P9412 wireless receiver diagnostics and EPP calibration");
 MODULE_LICENSE("GPL");
