@@ -25,6 +25,8 @@ enum gs201_action {
 	SLEEP_OFF,
 	GPU_SAVE,
 	GPU_CYCLE,
+	CHECK_WAKE,
+	TEST_WAKE,
 };
 
 static struct gs201_sleep soc;
@@ -36,6 +38,7 @@ static struct {
 	int rc;
 	u32 reached;
 	bool gpu_down;
+	int undo;
 	struct gs201_sleep_stats before;
 } last;
 
@@ -64,14 +67,30 @@ static int gs201_syscore_suspend(void *data)
 	if (ret)
 		return ret;
 
+	if (last.action >= CHECK_WAKE) {
+		ret = gs201_wake_check(s);
+		if (ret || last.action == CHECK_WAKE)
+			return ret ?: -ECANCELED;
+	}
+
 	ret = gs201_gpu_save(s);
 	if (ret)
 		return ret;
-	if (last.action == GPU_CYCLE) {
+	if (last.action >= GPU_CYCLE) {
 		ret = gs201_gpu_down(s);
 		last.gpu_down = !ret;
 	}
-	last.reached = readl(s->record + 4);
+	if (!ret && last.action == TEST_WAKE) {
+		ret = gs201_wake_arm(s);
+		if (!ret)
+			ret = gs201_wake_enter(s);
+		last.reached = readl(s->record + 4);
+		last.undo = gs201_wake_disarm(s, false);
+		if (last.undo)
+			ret = last.undo;
+	} else {
+		last.reached = readl(s->record + 4);
+	}
 	restore = gs201_gpu_up(s);
 	if (restore)
 		panic("gs201-sleep: unable to recover GPU, step %#x (%d)",
@@ -94,6 +113,11 @@ static int gs201_status_show(struct seq_file *m, void *unused)
 		return -EBUSY;
 	seq_printf(m, "action %d\nresult %d\nreached %#x\ngpu_down %u\n",
 		   last.action, last.rc, last.reached, last.gpu_down);
+	seq_printf(m, "undo %d\nmask %08x %08x %08x\nstatus %08x %08x\n",
+		   last.undo, soc.wake.eint[0], soc.wake.eint[1], soc.wake.eint[2],
+		   soc.wake.status[0], soc.wake.status[1]);
+	seq_printf(m, "mismatch %#x %#x\ndurations %#x\n",
+		   soc.wake.bad_reg, soc.wake.bad_value, soc.wake.durations);
 	seq_printf(m, "before %u %u %u\n", last.before.soc_down,
 		   last.before.mif_down, last.before.early);
 	mutex_unlock(&request_lock);
@@ -125,12 +149,17 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 		action = GPU_SAVE;
 	else if (sysfs_streq(buf, "gpu-cycle"))
 		action = GPU_CYCLE;
+	else if (sysfs_streq(buf, "wake-check"))
+		action = CHECK_WAKE;
+	else if (sysfs_streq(buf, "wake-test"))
+		action = TEST_WAKE;
 	else
 		return -EINVAL;
 
 	if (!mutex_trylock(&request_lock))
 		return -EBUSY;
 	memset(&last, 0, sizeof(last));
+	memset(&soc.wake, 0, sizeof(soc.wake));
 	last.action = action;
 	writel(GS201_SLEEP_MAGIC, soc.record);
 	writel(action, soc.record + 8);
@@ -139,6 +168,8 @@ static ssize_t gs201_request(struct file *file, const char __user *ubuf, size_t 
 	ret = pm_suspend(PM_SUSPEND_MEM);
 	WRITE_ONCE(owner, NULL);
 	last.rc = ret;
+	if (!last.reached)
+		last.reached = readl(soc.record + 4);
 	pr_info("action %u, result %d, reached %#x, last step %#x\n",
 		action, ret, last.reached, readl(soc.record + 4));
 	gs201_mark(&soc, 0xff);
@@ -198,6 +229,9 @@ static int __init gs201_sleep_init(void)
 		goto remove;
 	}
 	ret = gs201_record_init(&soc);
+	if (ret)
+		goto remove;
+	ret = gs201_wake_init(&soc);
 	if (ret)
 		goto remove;
 	ret = gs201_gpu_init(&soc);

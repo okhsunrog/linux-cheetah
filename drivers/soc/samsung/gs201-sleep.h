@@ -9,10 +9,24 @@
 struct device;
 struct regmap;
 
+struct gs201_wake {
+	u32 eint[3];
+	u32 status[2];
+	u32 original[7];
+	u32 durations;
+	u32 bad_reg;
+	u32 bad_value;
+	bool routed;
+	bool hint;
+	bool handshake;
+};
+
 /* One in-flight transition. Only the last CPU accesses the saved state. */
 struct gs201_sleep {
 	struct device *dev;
 	struct regmap *pmu;
+	struct regmap *intr;
+	struct gs201_wake wake;
 	struct acpm_handle *acpm;
 	void __iomem *record;
 	struct gs201_gpu *gpu;
@@ -24,6 +38,14 @@ static inline void gs201_mark(struct gs201_sleep *s, u32 step)
 	writel(step, s->record + 4);
 	readl(s->record + 4);
 }
+
+int gs201_wake_init(struct gs201_sleep *s);
+int gs201_wake_check(struct gs201_sleep *s);
+int gs201_read_wakeup(struct gs201_sleep *s);
+int gs201_check_hint(struct gs201_sleep *s);
+int gs201_wake_arm(struct gs201_sleep *s);
+int gs201_wake_enter(struct gs201_sleep *s);
+int gs201_wake_disarm(struct gs201_sleep *s, bool collapsed);
 
 int gs201_gpu_init(struct gs201_sleep *s);
 int gs201_gpu_save(struct gs201_sleep *s);
