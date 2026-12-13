@@ -126,20 +126,27 @@ static int p9412_check_epp(struct i2c_client *client)
 	ret = p9412_read(client, P9412_MODE, &mode, 1);
 	if (ret)
 		return ret;
-	if (mode != P9412_MODE_EPP)
+	if (mode != P9412_MODE_EPP) {
+		dev_info_ratelimited(&client->dev, "EPP unavailable: mode=%#x\n", mode);
 		return -EAGAIN;
+	}
 
 	ret = p9412_read(client, P9412_EPP_NEG_POWER, &power, 1);
 	if (ret)
 		return ret;
-	if (power != 20) /* 500 mW units */
+	if (power != 20) { /* 500 mW units */
+		dev_info_ratelimited(&client->dev, "EPP contract: %u mW\n", power * 500);
 		return -EAGAIN;
+	}
 
 	ret = p9412_read(client, P9412_VOUT_SET, data, 2);
 	if (ret)
 		return ret;
-	if (get_unaligned_le16(data) <= 550) /* Google uses BPP FOD through 5.5 V */
+	if (get_unaligned_le16(data) <= 550) { /* Google uses BPP FOD through 5.5 V */
+		dev_info_ratelimited(&client->dev, "EPP setpoint: %u mV\n",
+				     get_unaligned_le16(data) * 10);
 		return -EAGAIN;
+	}
 
 	ret = p9412_read(client, P9412_VRECT, data, sizeof(data));
 	if (ret)
@@ -147,19 +154,29 @@ static int p9412_check_epp(struct i2c_client *client)
 	mv = get_unaligned_le16(data + 2);
 	ma = get_unaligned_le16(data + 4);
 	temp = get_unaligned_le16(data + 6);
-	if (mv < 9000 || mv > 10500 || ma > 400 || !temp || temp >= 60)
+	if (mv < 9000 || mv > 10500 || ma > 400 || !temp || temp >= 60) {
+		dev_warn_ratelimited(&client->dev, "EPP range: %u mV %u mA %u C\n",
+				     mv, ma, temp);
 		return -ERANGE;
+	}
 
 	ret = p9412_read(client, P9412_STATUS, data, 4);
 	if (ret)
 		return ret;
-	if ((get_unaligned_le16(data) | get_unaligned_le16(data + 2)) & P9412_RX_FAULTS)
+	if ((get_unaligned_le16(data) | get_unaligned_le16(data + 2)) & P9412_RX_FAULTS) {
+		dev_warn_ratelimited(&client->dev, "EPP fault: status=%#06x irq=%#06x\n",
+				     get_unaligned_le16(data), get_unaligned_le16(data + 2));
 		return -EIO;
+	}
 
 	ret = p9412_read(client, P9412_MODE, &mode, 1);
 	if (ret)
 		return ret;
-	return mode == P9412_MODE_EPP ? 0 : -EAGAIN;
+	if (mode != P9412_MODE_EPP) {
+		dev_info_ratelimited(&client->dev, "EPP mode changed to %#x\n", mode);
+		return -EAGAIN;
+	}
+	return 0;
 }
 
 static int p9412_verify_fod(struct i2c_client *client)
@@ -214,8 +231,13 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 		return -EINVAL;
 
 	ret = p9412_check_epp(client);
-	if (!ret)
+	if (!ret) {
 		ret = p9412_verify_fod(client);
+		if (ret)
+			dev_info_ratelimited(&client->dev, "EPP FOD check failed: %d\n", ret);
+	} else if (ret != -ENXIO) {
+		dev_info_ratelimited(&client->dev, "EPP receiver check failed: %d\n", ret);
+	}
 
 	/* A receiver with no field normally NACKs. Only allow a verified load. */
 	val->intval = ret ? 0 : 250000;
