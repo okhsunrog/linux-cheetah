@@ -19,4 +19,4 @@ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
 obj-$(CONFIG_GS201_SLEEP)	+= gs201-sleep.o
 gs201-sleep-y			:= gs201-sleep-main.o gs201-sleep-gpu.o gs201-sleep-pmu.o \
 				   gs201-sleep-pads.o gs201-sleep-context.o \
-				   gs201-sleep-rails.o
+				   gs201-sleep-rails.o gs201-sleep-domain.o

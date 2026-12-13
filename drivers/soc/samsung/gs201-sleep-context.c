@@ -74,6 +74,9 @@ static const u32 drcg[] = {
 	0x10820104, 0x10c20104, 0x10030104,
 };
 
+/* NOCL0, NOCL1A, NOCL1B, NOCL2A reference clock change handshakes. */
+static const u32 noc_ref[] = { 0x1e000840, 0x20000840, 0x1e800840, 0x1f000840 };
+
 static const u32 dmc[] = {
 	0x2084f23c, 0x2094f23c, 0x20a4f23c, 0x20b4f23c,
 };
@@ -97,6 +100,7 @@ static const struct gs201_region regions[] = {
 	{ 0x18000000 }, { 0x18020000 },
 	{ 0x1c020000, 0x2204 }, { 0x1c0b0000, 0x2204 }, { 0x1c220000, 0x2284 },
 	{ 0x1cc00000, 0x2904 }, { 0x1e000000, 0x1b84 }, { 0x1e020000, 0x1b84 },
+	{ 0x20000000, 0x1b04 }, { 0x1e800000, 0x1a04 }, { 0x1f000000, 0x1a84 },
 	{ 0x1e080000 }, { 0x1e820000, 0x1a04 }, { 0x1f020000, 0x1a84 },
 	{ 0x20020000, 0x1b04 }, { 0x20510000, 0x1b04 },
 	{ 0x20800000 }, { 0x20820000 }, { 0x20840000 },
@@ -123,6 +127,7 @@ struct gs201_context {
 	struct gs201_reg local[ARRAY_SIZE(local_regs)];
 	struct gs201_reg unit[ARRAY_SIZE(units)];
 	struct gs201_reg bus[ARRAY_SIZE(drcg)];
+	struct gs201_reg noc[ARRAY_SIZE(noc_ref)];
 	struct gs201_reg memory[ARRAY_SIZE(dmc)];
 	struct gs201_reg ufs;
 	struct gs201_reg trex;
@@ -177,6 +182,8 @@ int gs201_context_init(struct gs201_sleep *s)
 		ret = map_regs(c, c->unit, units, ARRAY_SIZE(units));
 	if (!ret)
 		ret = map_regs(c, c->bus, drcg, ARRAY_SIZE(drcg));
+	if (!ret)
+		ret = map_regs(c, c->noc, noc_ref, ARRAY_SIZE(noc_ref));
 	if (!ret)
 		ret = map_regs(c, c->memory, dmc, ARRAY_SIZE(dmc));
 	if (!ret)
@@ -276,6 +283,61 @@ static int restore(struct gs201_sleep *s, struct gs201_reg *regs, size_t count,
 			return -EIO;
 	}
 	return 0;
+}
+
+/*
+ * pmucal_lpm_init sets up the interconnect before the first MIF power
+ * transition. exit_sleep alone would only set DRCG after a successful
+ * transition. Preserve the running system's policy across an abort.
+ */
+int gs201_bus_prepare(struct gs201_sleep *s)
+{
+	struct gs201_context *c = s->context;
+	unsigned int i;
+	u32 current_val;
+
+	capture(s, c->noc, ARRAY_SIZE(noc_ref), 0x810);
+	capture(s, c->bus, ARRAY_SIZE(drcg), 0x820);
+	s->gating = true;
+	for (i = 0; i < ARRAY_SIZE(noc_ref); i++) {
+		struct gs201_reg *r = c->noc + i;
+
+		if (!r->valid || (r->value & BIT(0)))
+			continue;
+		gs201_mark(s, 0x840 + i);
+		writel(r->value | BIT(0), r->addr);
+		if (!(readl(r->addr) & BIT(0)))
+			return -EIO;
+		s->noc_enabled |= BIT(i);
+	}
+	for (i = 0; i < ARRAY_SIZE(drcg); i++) {
+		struct gs201_reg *r = c->bus + i;
+
+		if (!r->valid)
+			continue;
+
+		gs201_mark(s, 0x850 + i);
+		writel(U32_MAX, r->addr);
+		current_val = readl(r->addr);
+		if (current_val != r->value)
+			s->bus_enabled |= BIT(i);
+	}
+	return 0;
+}
+
+int gs201_bus_finish(struct gs201_sleep *s)
+{
+	struct gs201_context *c = s->context;
+	int ret;
+
+	if (!s->gating)
+		return 0;
+	s->gating = false;
+	gs201_mark(s, 0x870);
+	ret = restore(s, c->bus, ARRAY_SIZE(drcg), true);
+	if (ret)
+		return ret;
+	return restore(s, c->noc, ARRAY_SIZE(noc_ref), true);
 }
 
 int gs201_context_restore_units(struct gs201_sleep *s)

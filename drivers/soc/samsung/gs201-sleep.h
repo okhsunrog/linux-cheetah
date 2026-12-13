@@ -38,10 +38,16 @@ struct gs201_sleep {
 	struct acpm_handle *acpm;
 	void __iomem *record;
 	struct gs201_gpu *gpu;
+	struct gs201_eh *eh;
+	struct device *aoc;
+	void __iomem *aoc_req;
 	struct gs201_context *context;
 	unsigned int saved;
 	unsigned int changed;
 	unsigned int saved_units;
+	bool gating;
+	u32 bus_enabled;
+	u32 noc_enabled;
 	struct device *pins[5];
 	bool pads_ready;
 	bool vcc_off;
@@ -62,6 +68,8 @@ int gs201_rails_finish(struct gs201_sleep *s);
 int gs201_context_init(struct gs201_sleep *s);
 int gs201_context_save(struct gs201_sleep *s);
 int gs201_context_restore_units(struct gs201_sleep *s);
+int gs201_bus_prepare(struct gs201_sleep *s);
+int gs201_bus_finish(struct gs201_sleep *s);
 int gs201_context_exit(struct gs201_sleep *s);
 
 int gs201_pads_init(struct gs201_sleep *s);
@@ -69,6 +77,7 @@ int gs201_pads_check(struct gs201_sleep *s);
 int gs201_pads_restore(struct gs201_sleep *s);
 
 int gs201_wake_init(struct gs201_sleep *s);
+int gs201_aoc_check(struct gs201_sleep *s, u32 requests);
 int gs201_wake_check(struct gs201_sleep *s);
 int gs201_read_wakeup(struct gs201_sleep *s);
 int gs201_check_hint(struct gs201_sleep *s);
@@ -80,5 +89,11 @@ int gs201_gpu_init(struct gs201_sleep *s);
 int gs201_gpu_save(struct gs201_sleep *s);
 int gs201_gpu_down(struct gs201_sleep *s);
 int gs201_gpu_up(struct gs201_sleep *s);
+
+int gs201_domain_switch(struct gs201_sleep *s, u32 domain, bool on);
+int gs201_domain_context(u32 tzpc, bool restore);
+int gs201_eh_init(struct gs201_sleep *s);
+int gs201_eh_down(struct gs201_sleep *s);
+int gs201_eh_up(struct gs201_sleep *s);
 
 #endif
