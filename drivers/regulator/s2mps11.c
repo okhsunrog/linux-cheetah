@@ -2142,12 +2142,31 @@ static const struct regulator_ops s2mpg13_ldo_ops = {
 #define regulator_desc_s2mpg13_ldo_own(_num, _g, _en_mask)			\
 	regulator_desc_s2mpg13_ldo(_num, _g, 64, L##_num##S_CTRL, _en_mask)
 
-/* BUCKA supplies shared I/O. Firmware owns both voltage and mode. */
-static const struct regulator_ops s2mpg13_bucka_ops = {
+/*
+ * Firmware owns GS201 buck voltages and modes. Report the same selectors
+ * as the vendor drivers, without allowing writes. Selector readback does
+ * not measure the output voltage or track external enable signals.
+ */
+static const struct regulator_ops gs201_buck_ops = {
 	.list_voltage		= regulator_list_voltage_linear,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.is_enabled		= regulator_is_enabled_regmap,
 };
+
+#define GS201_BUCK(_name, _id, _min, _step, _n, _ctrl, _mask, _out) {	\
+	.name		= _name,					\
+	.id		= _id,						\
+	.ops		= &gs201_buck_ops,				\
+	.type		= REGULATOR_VOLTAGE,				\
+	.owner		= THIS_MODULE,					\
+	.min_uV		= _min,						\
+	.uV_step	= _step,					\
+	.n_voltages	= _n,						\
+	.enable_reg	= _ctrl,					\
+	.enable_mask	= _mask,					\
+	.vsel_reg	= _out,						\
+	.vsel_mask	= (_n) - 1,					\
+}
 
 static const struct regulator_desc s2mpg13_regulators[] = {
 	regulator_desc_s2mpg13_ldo(1, 4, 128, LDO_CTRL1, GENMASK(1, 0)),
@@ -2183,7 +2202,7 @@ static const struct regulator_desc s2mpg13_regulators[] = {
 		.id		= S2MPG13_BUCKA,
 		.of_match	= of_match_ptr("bucka"),
 		.regulators_node = of_match_ptr("regulators"),
-		.ops		= &s2mpg13_bucka_ops,
+		.ops		= &gs201_buck_ops,
 		.type		= REGULATOR_VOLTAGE,
 		.owner		= THIS_MODULE,
 		.min_uV		= 600000,
@@ -2194,11 +2213,37 @@ static const struct regulator_desc s2mpg13_regulators[] = {
 		.enable_reg	= S2MPG13_PMIC_BUCKA_CTRL,
 		.enable_mask	= GENMASK(7, 6),
 	},
+	GS201_BUCK("buck1s", S2MPG13_BUCK1, 200000, 6250, 256,
+		   S2MPG13_PMIC_B1S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B1S_OUT1),
+	GS201_BUCK("buck2s", S2MPG13_BUCK2, 200000, 6250, 256,
+		   S2MPG13_PMIC_B2S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B2S_OUT1),
+	GS201_BUCK("buck3s", S2MPG13_BUCK3, 200000, 6250, 256,
+		   S2MPG13_PMIC_B3S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B3S_OUT1),
+	GS201_BUCK("buck4s", S2MPG13_BUCK4, 200000, 6250, 256,
+		   S2MPG13_PMIC_B4S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B4S_OUT),
+	GS201_BUCK("buck5s", S2MPG13_BUCK5, 200000, 6250, 256,
+		   S2MPG13_PMIC_B5S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B5S_OUT),
+	GS201_BUCK("buck6s", S2MPG13_BUCK6, 200000, 6250, 256,
+		   S2MPG13_PMIC_B6S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B6S_OUT1),
+	GS201_BUCK("buck7s", S2MPG13_BUCK7, 600000, 12500, 256,
+		   S2MPG13_PMIC_B7S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B7S_OUT1),
+	GS201_BUCK("buck8s", S2MPG13_BUCK8, 200000, 6250, 256,
+		   S2MPG13_PMIC_B8S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B8S_OUT1),
+	GS201_BUCK("buck9s", S2MPG13_BUCK9, 200000, 6250, 256,
+		   S2MPG13_PMIC_B9S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B9S_OUT1),
+	GS201_BUCK("buck10s", S2MPG13_BUCK10, 200000, 6250, 256,
+		   S2MPG13_PMIC_B10S_CTRL, GENMASK(7, 6), S2MPG13_PMIC_B10S_OUT),
+	GS201_BUCK("buckc", S2MPG13_BUCKC, 200000, 6250, 256,
+		   S2MPG13_PMIC_BUCKC_CTRL, GENMASK(7, 6), S2MPG13_PMIC_BUCKC_OUT),
+	GS201_BUCK("buckd", S2MPG13_BUCKD, 600000, 12500, 256,
+		   S2MPG13_PMIC_BUCKD_CTRL, GENMASK(7, 6), S2MPG13_PMIC_BUCKD_OUT),
+	GS201_BUCK("buckboost", S2MPG13_BUCKBOOST, 2600000, 12500, 128,
+		   S2MPG13_PMIC_BB_CTRL, BIT(7), S2MPG13_PMIC_BB_OUT1),
 };
 
 /*
  * S2MPG12 (gs201 main PMIC) LDOs, from Google's GPL s2mpg12-regulator.c.
- * Bucks are not described. Most LDOs enable from their own control
+ * Most LDOs enable from their own control
  * register. LDO7M, LDO11M-LDO13M, LDO15M, LDO17M, LDO19M and LDO22M
  * enable from LDO_CTRL1 or LDO_CTRL2. A two-bit enable field is an
  * operating mode as on S2MPG13. Rails with no DT node get no
@@ -2261,6 +2306,26 @@ static const struct regulator_desc s2mpg12_regulators[] = {
 	regulator_desc_s2mpg12_ldo(26, 5, 64, L26M_CTRL, L26M_CTRL, GENMASK(7, 6)),
 	regulator_desc_s2mpg12_ldo(27, 5, 64, L27M_CTRL, L27M_CTRL, BIT(7)),
 	regulator_desc_s2mpg12_ldo(28, 3, 64, L28M_CTRL, L28M_CTRL, BIT(7)),
+	GS201_BUCK("buck1m", S2MPG12_BUCK1, 200000, 6250, 256,
+		   S2MPG12_PMIC_B1M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B1M_OUT1),
+	GS201_BUCK("buck2m", S2MPG12_BUCK2, 200000, 6250, 256,
+		   S2MPG12_PMIC_B2M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B2M_OUT1),
+	GS201_BUCK("buck3m", S2MPG12_BUCK3, 200000, 6250, 256,
+		   S2MPG12_PMIC_B3M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B3M_OUT1),
+	GS201_BUCK("buck4m", S2MPG12_BUCK4, 200000, 6250, 256,
+		   S2MPG12_PMIC_B4M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B4M_OUT1),
+	GS201_BUCK("buck5m", S2MPG12_BUCK5, 200000, 6250, 256,
+		   S2MPG12_PMIC_B5M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B5M_OUT1),
+	GS201_BUCK("buck6m", S2MPG12_BUCK6, 200000, 6250, 256,
+		   S2MPG12_PMIC_B6M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B6M_OUT1),
+	GS201_BUCK("buck7m", S2MPG12_BUCK7, 200000, 6250, 256,
+		   S2MPG12_PMIC_B7M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B7M_OUT1),
+	GS201_BUCK("buck8m", S2MPG12_BUCK8, 200000, 6250, 256,
+		   S2MPG12_PMIC_B8M_CTRL, BIT(7), S2MPG12_PMIC_B8M_OUT1),
+	GS201_BUCK("buck9m", S2MPG12_BUCK9, 200000, 6250, 256,
+		   S2MPG12_PMIC_B9M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B9M_OUT1),
+	GS201_BUCK("buck10m", S2MPG12_BUCK10, 200000, 6250, 256,
+		   S2MPG12_PMIC_B10M_CTRL, GENMASK(7, 6), S2MPG12_PMIC_B10M_OUT1),
 };
 
 static const struct regulator_desc s2mpu05_regulators[] = {
