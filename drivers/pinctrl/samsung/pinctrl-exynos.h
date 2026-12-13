@@ -225,16 +225,20 @@
 		.name			= id			\
 	}
 
-#define GS101_PIN_BANK_EINTW(pins, reg, id, offs, fltcon_offs) \
+#define GS_PIN_BANK_EINTW(pins, reg, id, offs, fltcon_offs, wake_bit) \
 	{								\
 		.type			= &exynos850_bank_type_alive,	\
 		.pctl_offset		= reg,				\
 		.nr_pins		= pins,				\
 		.eint_type		= EINT_TYPE_WKUP,		\
 		.eint_offset		= offs,				\
+		.eint_num		= wake_bit,			\
 		.eint_fltcon_offset	= fltcon_offs,			\
 		.name			= id				\
 	}
+
+#define GS101_PIN_BANK_EINTW(pins, reg, id, offs, fltcon_offs) \
+	GS_PIN_BANK_EINTW(pins, reg, id, offs, fltcon_offs, 0)
 
 #define ARTPEC_PIN_BANK_EINTG(pins, reg, id, offs)			\
 	{								\
