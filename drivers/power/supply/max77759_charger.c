@@ -234,6 +234,7 @@ struct max77759_charger {
 	bool otg_stopped;	/* unbind or shutdown: no OTG boost any more */
 	bool wcin_busy;
 	bool wcin_selected;
+	bool wcin_charging;
 	unsigned int saved_wcin_ilim;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
@@ -833,6 +834,8 @@ static int __charger_set_mode(struct max77759_charger *chg,
 #define WCIN_ILIM_MASK		GENMASK(5, 0)
 #define WCIN_TRIAL_UA		250000
 #define WCIN_TRIAL_CODE		(3 + (WCIN_TRIAL_UA - 125000) / 31250)
+#define WCIN_TRIAL_CC_UA	200000
+#define WCIN_TRIAL_CC_CODE	3
 #define WCIN_DTLS_MASK		GENMASK(4, 3)
 #define WCIN_STS		BIT(4)
 #define INPUT_WCIN		MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL
@@ -901,6 +904,11 @@ static int wcin_stop(struct max77759_charger *chg)
 		restore = wcin_route(chg, false);
 		if (!off && !restore) {
 			chg->wcin_selected = false;
+			if (chg->wcin_charging) {
+				chg->wcin_charging = false;
+				/* The guard may have changed tiers during the trial. */
+				charger_apply_limits(chg);
+			}
 			return 0;
 		}
 	}
@@ -948,7 +956,9 @@ static void charger_apply_limits(struct max77759_charger *chg)
 	bool inhibit = chg->guard_inhibit || level >= THERM_LEVELS ||
 		       chg->limit_hold || chg->user_hold;
 
-	if (level && level < THERM_LEVELS &&
+	if (chg->wcin_charging)
+		set_fast_charge_current_cap(chg, min(chg->base_cc_ua, WCIN_TRIAL_CC_UA));
+	else if (level && level < THERM_LEVELS &&
 	    THERM_MAIN_UA(level) < chg->base_cc_ua)
 		set_fast_charge_current_cap(chg, THERM_MAIN_UA(level));
 	else
@@ -957,7 +967,9 @@ static void charger_apply_limits(struct max77759_charger *chg)
 	if (chg->inhibit == inhibit)
 		return;
 	chg->inhibit = inhibit;
-	if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+	if (chg->wcin_charging && inhibit)
+		wcin_stop(chg);
+	else if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
 		charger_write_mode(chg, chg->mode);
 }
 
@@ -1310,7 +1322,7 @@ static DEVICE_ATTR_WO(droop_test);
 static int guard_read(int *decic, int *uv, int *ua);
 
 /* An independent temperature check on every sample, including before enable. */
-static int wcin_load_allowed(void)
+static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 {
 	struct thermal_zone_device *zone;
 	union power_supply_propval val;
@@ -1328,6 +1340,21 @@ static int wcin_load_allowed(void)
 		return ret;
 	if (coil < 5000 || coil >= 42000 || batt < 100 || batt >= 400)
 		return -ERANGE;
+	if (charge) {
+		struct power_supply *battery;
+
+		if (uv < 3500000 || uv >= 4150000 || ua > 300000)
+			return -ERANGE;
+		battery = power_supply_get_by_name(guard_psy);
+		if (!battery)
+			return -ENODEV;
+		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_CAPACITY, &val);
+		power_supply_put(battery);
+		if (ret)
+			return ret;
+		if (val.intval < 0 || val.intval >= READ_ONCE(chg->limit_end))
+			return -EBUSY;
+	}
 
 	rx = power_supply_get_by_name("p9412-wireless");
 	if (!rx)
@@ -1364,7 +1391,9 @@ static int wcin_check_input(struct max77759_charger *chg, bool running)
 	if (!running)
 		return 0;
 
-	if (!chg->wcin_selected || chg->mode != MAX77759_CHGR_MODE_BUCK_ON ||
+	if (!chg->wcin_selected ||
+	    chg->mode != (chg->wcin_charging ? MAX77759_CHGR_MODE_CHG_BUCK_ON :
+						MAX77759_CHGR_MODE_BUCK_ON) ||
 	    !(ok & MAX77759_CHGR_REG_CHG_INT_WCIN))
 		return -ENOLINK;
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_02, &details);
@@ -1410,17 +1439,59 @@ static int wcin_start(struct max77759_charger *chg)
 	return wcin_mode(chg, MAX77759_CHGR_MODE_BUCK_ON);
 }
 
-/* One synchronous trial, never a persistent enable or battery charge request. */
+/* Start with the buck alone. Check the input FET and live guard limits
+ * before connecting the battery. Do not raise the guard's float voltage.
+ */
+static int wcin_charge_step(struct max77759_charger *chg)
+{
+	unsigned int cv, cc, mode;
+	int ret;
+
+	lockdep_assert_held(&chg->lock);
+	if (chg->inhibit || chg->limit_hold || chg->user_hold ||
+	    READ_ONCE(chg->guard_cc_ua) < WCIN_TRIAL_CC_UA ||
+	    chg->base_cc_ua < WCIN_TRIAL_CC_UA)
+		return -EBUSY;
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_04, &cv);
+	if (ret)
+		return ret;
+	cv = FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_04_CHG_CV_PRM, cv);
+	if (cv > 20 || 4000 + cv * 10 > READ_ONCE(chg->guard_fv_mv))
+		return -ERANGE;
+
+	if (!chg->wcin_charging) {
+		chg->wcin_charging = true;
+		ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
+				 MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, WCIN_TRIAL_CC_CODE);
+		if (ret)
+			return ret;
+		return wcin_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
+	}
+
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_02, &cc);
+	if (ret)
+		return ret;
+	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, cc) != WCIN_TRIAL_CC_CODE)
+		return -EIO;
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00, &mode);
+	if (ret)
+		return ret;
+	return FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode) ==
+		MAX77759_CHGR_MODE_CHG_BUCK_ON ? 0 : -EIO;
+}
+
+/* One synchronous trial. The original "1" request stays buck-only. */
 static ssize_t wcin_test_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
 	struct max77759_charger *chg = dev_get_drvdata(dev);
 	unsigned long deadline;
+	bool charge = sysfs_streq(buf, "charge");
 	int ret, stop;
 
 	if (!of_machine_is_compatible("google,gs201-cheetah"))
 		return -ENODEV;
-	if (!sysfs_streq(buf, "1"))
+	if (!charge && !sysfs_streq(buf, "1"))
 		return -EINVAL;
 	scoped_guard(mutex, &chg->lock) {
 		if (chg->wcin_busy || chg->wcin_selected)
@@ -1428,7 +1499,7 @@ static ssize_t wcin_test_store(struct device *dev, struct device_attribute *attr
 		chg->wcin_busy = true;
 	}
 
-	ret = wcin_load_allowed();
+	ret = wcin_load_allowed(chg, charge);
 	if (!ret) {
 		scoped_guard(mutex, &chg->lock)
 			ret = wcin_start(chg);
@@ -1439,17 +1510,22 @@ static ssize_t wcin_test_store(struct device *dev, struct device_attribute *attr
 			ret = -EINTR;
 			break;
 		}
-		scoped_guard(mutex, &chg->lock)
+		ret = wcin_load_allowed(chg, charge);
+		if (ret)
+			break;
+		scoped_guard(mutex, &chg->lock) {
 			ret = wcin_check_input(chg, true);
-		if (!ret)
-			ret = wcin_load_allowed();
+			if (!ret && charge)
+				ret = wcin_charge_step(chg);
+		}
 	}
 
 	scoped_guard(mutex, &chg->lock) {
 		stop = wcin_stop(chg);
 		chg->wcin_busy = false;
 	}
-	dev_info(dev, "WCIN buck-only trial: result=%d restore=%d\n", ret, stop);
+	dev_info(dev, "WCIN %s trial: result=%d restore=%d\n",
+		 charge ? "charge" : "buck-only", ret, stop);
 	if (stop || ret)
 		return stop ?: ret;
 	return count;
