@@ -25,5 +25,10 @@ patternProperties:
       Properties for a single LDO regulator.
     properties:
       regulator-ramp-delay: false
+      regulator-initial-mode:
+        description:
+          Enable selection to restore after a disable. Two-bit LDOs can
+          use standby (1) or normal on (3). See samsung,s2mpg12-regulator.h.
+        enum: [1, 3]
 
 additionalProperties: false

@@ -24,6 +24,10 @@ properties:
         - const: snps,dwc3
         - const: synopsys,dwc3
           deprecated: true
+    description:
+      On Google Tensor G2 an external Type-C controller can detect a cable
+      with the USB PHY powered down. Use "google,gs201-dwc3", "snps,dwc3"
+      for this integration with a USB role switch.
 
   reg:
     maxItems: 1
