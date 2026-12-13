@@ -32,6 +32,7 @@ SoC-specific documents
    :maxdepth: 1
 
    google/chromebook-boot-flow
+   google/gs201-sleep
 
    ixp4xx
 
