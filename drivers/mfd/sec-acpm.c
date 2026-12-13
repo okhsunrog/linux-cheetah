@@ -518,7 +518,7 @@ static const struct regmap_config s2mpg12_regmap_config_mt_trim = {
  * common block is read only. In the PM block only the LDO control registers
  * can be written, and in the GPIO block only the per-pin control registers.
  * The interrupt status registers (clear on read) are never read, so nothing
- * here can change a buck converter or lose an interrupt. BUCKA status and
+ * here can change a buck converter or lose an interrupt. Buck mode and
  * voltage are read-only. No caching.
  */
 static const struct regmap_range s2mpg13_common_registers[] = {
@@ -544,7 +544,9 @@ static const struct regmap_config s2mpg13_regmap_config_common = {
 
 static const struct regmap_range s2mpg13_pmic_rd_registers[] = {
 	regmap_reg_range(S2MPG13_PMIC_INT1M, S2MPG13_PMIC_INT4M),
-	regmap_reg_range(S2MPG13_PMIC_BUCKA_CTRL, S2MPG13_PMIC_BUCKA_OUT),
+	regmap_reg_range(S2MPG13_PMIC_B1S_CTRL, S2MPG13_PMIC_B9S_OUT1),
+	/* Skip the secondary selector B9S_OUT2. */
+	regmap_reg_range(S2MPG13_PMIC_B10S_CTRL, S2MPG13_PMIC_BB_OUT1),
 	regmap_reg_range(S2MPG13_PMIC_L1S_CTRL, S2MPG13_PMIC_LDO_CTRL2),
 };
 
