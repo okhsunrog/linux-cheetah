@@ -5,6 +5,9 @@
  */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
@@ -309,6 +312,10 @@ static int p9412_end_fault(struct i2c_client *client)
 struct p9412_events {
 	struct i2c_client *client;
 	struct power_supply *psy;
+	struct gpio_desc *enable;
+	struct notifier_block source_nb;
+	struct delayed_work source_work;
+	bool wired;
 	int irq;
 	bool armed;
 	bool failed;
@@ -411,6 +418,8 @@ static int p9412_prepare_epp(struct i2c_client *client)
 	int ret;
 
 	guard(mutex)(&p9412_cmd_lock);
+	if (events->wired)
+		return -EAGAIN;
 	ret = p9412_check_epp(client, true, NULL);
 	if (ret == P9412_STARTUP_OVC)
 		ret = p9412_ack_startup_ovc(client);
@@ -543,6 +552,108 @@ static void p9412_remove_debugfs(void *data)
 	debugfs_remove(data);
 }
 
+/* Pantah routes cpout-en through P9XXX_GPIO_CPOUT_EN. On Cheetah
+ * gpio_wlc_en and gpio_qien alias the same active-low QI_EN_L.
+ * CHGIN can be valid but unable to conduct while VOUT is still high,
+ * so test PRESENT, not ONLINE. Do not rely on a cable edge at boot.
+ */
+static void p9412_source_work(struct work_struct *work)
+{
+	struct p9412_events *events = container_of(to_delayed_work(work),
+						   struct p9412_events, source_work);
+	union power_supply_propval present;
+	struct power_supply *charger;
+	int ret;
+
+	charger = power_supply_get_by_name("max77759-charger");
+	if (!charger)
+		return;
+	ret = power_supply_get_property(charger, POWER_SUPPLY_PROP_PRESENT, &present);
+	power_supply_put(charger);
+	if (ret) {
+		mod_delayed_work(system_freezable_wq, &events->source_work,
+				 msecs_to_jiffies(1000));
+		return;
+	}
+
+	scoped_guard(mutex, &p9412_cmd_lock) {
+		if (events->wired == !!present.intval)
+			return;
+		ret = gpiod_direction_output(events->enable, !present.intval);
+		if (ret) {
+			dev_err_ratelimited(&events->client->dev, "QI_EN_L failed: %d\n", ret);
+			return;
+		}
+		events->wired = !!present.intval;
+	}
+	power_supply_changed(events->psy);
+}
+
+static int p9412_source_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct p9412_events *events = container_of(nb, struct p9412_events, source_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, "max77759-charger"))
+		queue_delayed_work(system_freezable_wq, &events->source_work,
+				   msecs_to_jiffies(100));
+	return NOTIFY_OK;
+}
+
+static void p9412_unregister_source(void *data)
+{
+	struct p9412_events *events = data;
+
+	power_supply_unreg_notifier(&events->source_nb);
+}
+
+static int p9412_source_init(struct p9412_events *events)
+{
+	struct i2c_client *client = events->client;
+	struct device *dev = &client->dev;
+	u32 base;
+	int ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah") || client->addr != 0x3c)
+		return 0;
+	if (dev->of_node) {
+		events->enable = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
+	} else {
+		struct gpiod_lookup_table *lookup;
+
+		if (of_property_read_u32(client->adapter->dev.of_node, "reg", &base) ||
+		    base != 0x10da0000)
+			return -ENODEV;
+		lookup = devm_kzalloc(dev, struct_size(lookup, table, 2), GFP_KERNEL);
+		if (!lookup)
+			return -ENOMEM;
+		lookup->dev_id = dev_name(dev);
+		lookup->table[0] = GPIO_LOOKUP("gpp0", 0, "enable", GPIO_ACTIVE_LOW);
+		gpiod_add_lookup_table(lookup);
+		events->enable = devm_gpiod_get(dev, "enable", GPIOD_ASIS);
+		gpiod_remove_lookup_table(lookup);
+	}
+	if (IS_ERR(events->enable))
+		return dev_err_probe(dev, PTR_ERR(events->enable), "cannot acquire QI_EN_L\n");
+	if (!gpiod_is_active_low(events->enable))
+		return -EINVAL;
+	ret = gpiod_get_value_cansleep(events->enable);
+	if (ret < 0)
+		return ret;
+	events->wired = !ret;
+	ret = devm_delayed_work_autocancel(dev, &events->source_work, p9412_source_work);
+	if (ret)
+		return ret;
+	events->source_nb.notifier_call = p9412_source_changed;
+	ret = power_supply_reg_notifier(&events->source_nb);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(dev, p9412_unregister_source, events);
+	if (!ret)
+		queue_delayed_work(system_freezable_wq, &events->source_work, 0);
+	return ret;
+}
+
 static int p9412_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -590,6 +701,9 @@ static int p9412_probe(struct i2c_client *client)
 	} else {
 		dev_warn(dev, "no receiver IRQ, using polled supervision\n");
 	}
+	ret = p9412_source_init(events);
+	if (ret)
+		return ret;
 	return device_create_file(dev, &dev_attr_prepare_epp);
 }
 
