@@ -161,7 +161,7 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit
 	mv = get_unaligned_le16(data + 2);
 	ma = get_unaligned_le16(data + 4);
 	temp = get_unaligned_le16(data + 6);
-	if (mv < 9000 || mv > 10500 || ma > (limit_ua ? 1050 : 400) || !temp || temp >= 60) {
+	if (mv < 9000 || mv > 10500 || ma > (limit_ua ? 1050 : 400) || !temp || temp == 0xffff) {
 		dev_warn_ratelimited(&client->dev, "EPP range: %u mV %u mA %u C\n",
 				     mv, ma, temp);
 		return -ERANGE;
@@ -176,7 +176,7 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit
 		dev_warn_ratelimited(&client->dev, "EPP fault: status=%#06x irq=%#06x\n",
 				     status, irq);
 		/* Only the explicit pre-load step may acknowledge an old OVC. */
-		if (preparing && ma < 100 && temp < 55 && !(status & P9412_RX_FAULTS) &&
+		if (preparing && ma < 100 && !(status & P9412_RX_FAULTS) &&
 		    (irq & P9412_RX_FAULTS) == P9412_OVC)
 			return P9412_STARTUP_OVC;
 		return -EIO;
@@ -189,19 +189,12 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit
 		dev_info_ratelimited(&client->dev, "EPP mode changed to %#x\n", mode);
 		return -EAGAIN;
 	}
-	/* Google p9xxx_check_neg_power selects 1 A for 10 W EPP.
-	 * Preserve the low-load operating point on droop or die heating.
+	/* As on pantah, use the 10 W contract for ICL. Die temperature
+	 * is telemetry. Hardware OVT above and the skin and battery
+	 * controllers in the charger own thermal protection.
 	 */
-	if (limit_ua) {
-		if (mv < 9600 || temp >= 55)
-			*limit_ua = 250000;
-		else if (temp >= 54)
-			*limit_ua = 625000;
-		else if (temp >= 53)
-			*limit_ua = 812500;
-		else
-			*limit_ua = 1000000;
-	}
+	if (limit_ua)
+		*limit_ua = mv < 9600 ? 250000 : 1000000;
 	return 0;
 }
 
@@ -257,14 +250,62 @@ static int p9412_verify_fod(struct i2c_client *client)
 	return memcmp(data, cheetah_fod_epp, sizeof(data)) ? -ENODATA : 0;
 }
 
+static DEFINE_MUTEX(p9412_cmd_lock);
+
+/* Called only after the load has been disconnected. Never clear a
+ * latched fault. Match pantah's EPT reason and bounded repeat count.
+ */
+static int p9412_end_fault(struct i2c_client *client)
+{
+	const u8 send[] = { 0, P9412_CMD, BIT(3), 0 };
+	u8 reason[] = { 0, 0x3f, 0 };
+	u8 data[4];
+	unsigned int faults;
+	int i, ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah") || client->addr != 0x3c)
+		return -ENODEV;
+
+	guard(mutex)(&p9412_cmd_lock);
+	for (i = 0; i < 3; i++) {
+		if (i)
+			msleep(500);
+		ret = p9412_read(client, P9412_CHIP_ID, data, 2);
+		if (ret || get_unaligned_le16(data) != P9412_EXPECTED_ID)
+			return ret ?: -ENODEV;
+		ret = p9412_read(client, P9412_STATUS, data, sizeof(data));
+		if (ret)
+			return ret;
+		faults = get_unaligned_le16(data) | get_unaligned_le16(data + 2);
+		if (faults & BIT(4))
+			reason[2] = 4; /* overvoltage */
+		else if (faults & BIT(2))
+			reason[2] = 3; /* overtemperature */
+		else
+			return 0;
+		ret = p9412_command_idle(client);
+		if (ret)
+			return ret;
+		ret = i2c_master_send(client, reason, sizeof(reason));
+		if (ret != sizeof(reason))
+			return ret < 0 ? ret : -EIO;
+		ret = p9412_command_idle(client);
+		if (ret)
+			return ret;
+		ret = i2c_master_send(client, send, sizeof(send));
+		if (ret != sizeof(send))
+			return ret < 0 ? ret : -EIO;
+	}
+	return 0;
+}
+
 /* Only a pre-load request can change the calibration. */
 static int p9412_prepare_epp(struct i2c_client *client)
 {
-	static DEFINE_MUTEX(prepare_lock);
 	u8 msg[2 + sizeof(cheetah_fod_epp)];
 	int ret;
 
-	guard(mutex)(&prepare_lock);
+	guard(mutex)(&p9412_cmd_lock);
 	ret = p9412_check_epp(client, true, NULL);
 	if (ret == P9412_STARTUP_OVC)
 		ret = p9412_ack_startup_ovc(client);
@@ -304,7 +345,11 @@ static DEVICE_ATTR_WO(prepare_epp);
 static int p9412_set_property(struct power_supply *psy, enum power_supply_property prop,
 			      const union power_supply_propval *val)
 {
-	if (prop != POWER_SUPPLY_PROP_ONLINE || val->intval != 1)
+	if (prop != POWER_SUPPLY_PROP_ONLINE)
+		return -EINVAL;
+	if (!val->intval)
+		return p9412_end_fault(power_supply_get_drvdata(psy));
+	if (val->intval != 1)
 		return -EINVAL;
 	return p9412_prepare_epp(power_supply_get_drvdata(psy));
 }
