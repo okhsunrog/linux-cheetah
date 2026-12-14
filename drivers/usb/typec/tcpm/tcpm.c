@@ -572,6 +572,8 @@ struct tcpm_port {
 
 	/* Partner capabilities/requests */
 	u32 sink_request;
+	u32 pending_rdo;
+	u32 contract_rdo;
 	u32 source_caps[PDO_MAX_OBJECTS];
 	unsigned int nr_source_caps;
 	u32 sink_caps[PDO_MAX_OBJECTS];
@@ -3527,7 +3529,7 @@ static void tcpm_pd_handle_msg(struct tcpm_port *port,
 
 static int tcpm_register_source_caps(struct tcpm_port *port)
 {
-	struct usb_power_delivery_desc desc = { port->negotiated_rev };
+	struct usb_power_delivery_desc desc = { .revision = (port->negotiated_rev + 1) << 8 };
 	struct usb_power_delivery_capabilities_desc caps = { };
 	struct usb_power_delivery_capabilities *cap = port->partner_source_caps;
 
@@ -3555,7 +3557,7 @@ static int tcpm_register_source_caps(struct tcpm_port *port)
 
 static int tcpm_register_sink_caps(struct tcpm_port *port)
 {
-	struct usb_power_delivery_desc desc = { port->negotiated_rev };
+	struct usb_power_delivery_desc desc = { .revision = (port->negotiated_rev + 1) << 8 };
 	struct usb_power_delivery_capabilities_desc caps = { };
 	struct usb_power_delivery_capabilities *cap;
 
@@ -3607,7 +3609,6 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		tcpm_validate_caps(port, port->source_caps,
 				   port->nr_source_caps);
 
-		tcpm_register_source_caps(port);
 
 		/*
 		 * Adjust revision in subsequent message headers, as required,
@@ -3625,6 +3626,8 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 			if (port->negotiated_rev_prime > port->negotiated_rev)
 				port->negotiated_rev_prime = port->negotiated_rev;
 		}
+
+		tcpm_register_source_caps(port);
 
 		if (port->pwr_role == TYPEC_SOURCE) {
 			if (port->ams == GET_SOURCE_CAPABILITIES)
@@ -3811,6 +3814,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		switch (port->state) {
 		case SNK_TRANSITION_SINK:
 			if (port->vbus_present) {
+				WRITE_ONCE(port->contract_rdo, port->pending_rdo);
 				tcpm_set_current_limit(port,
 						       port->req_current_limit,
 						       port->req_supply_voltage);
@@ -4818,6 +4822,7 @@ static int tcpm_pd_send_request(struct tcpm_port *port)
 				  port->data_role,
 				  port->negotiated_rev,
 				  port->message_id, 1);
+	port->pending_rdo = rdo;
 	msg.payload[0] = cpu_to_le32(rdo);
 
 	return tcpm_pd_transmit(port, TCPC_TX_SOP, &msg);
@@ -4963,6 +4968,7 @@ static int tcpm_pd_send_aug_supply_request(struct tcpm_port *port,
 				  port->data_role,
 				  port->negotiated_rev,
 				  port->message_id, 1);
+	port->pending_rdo = rdo;
 	msg.payload[0] = cpu_to_le32(rdo);
 
 	return tcpm_pd_transmit(port, TCPC_TX_SOP, &msg);
@@ -5182,6 +5188,8 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
 
 static void tcpm_reset_port(struct tcpm_port *port)
 {
+	WRITE_ONCE(port->contract_rdo, 0);
+	port->pending_rdo = 0;
 	tcpm_enable_auto_vbus_discharge(port, false);
 	port->in_ams = false;
 	port->ams = NONE_AMS;
@@ -5551,6 +5559,7 @@ static void run_state_machine(struct tcpm_port *port)
 		port->message_id_prime = 0;
 		port->rx_msgid = -1;
 		port->rx_msgid_prime = -1;
+		WRITE_ONCE(port->contract_rdo, 0);
 		port->explicit_contract = false;
 		/* SNK -> SRC POWER/FAST_ROLE_SWAP finished */
 		if (port->ams == POWER_ROLE_SWAP ||
@@ -5823,6 +5832,7 @@ static void run_state_machine(struct tcpm_port *port)
 		port->message_id_prime = 0;
 		port->rx_msgid = -1;
 		port->rx_msgid_prime = -1;
+		WRITE_ONCE(port->contract_rdo, 0);
 		port->explicit_contract = false;
 
 		if (port->ams == POWER_ROLE_SWAP ||
@@ -6219,6 +6229,7 @@ static void run_state_machine(struct tcpm_port *port)
 		tcpm_partner_source_caps_reset(port);
 		tcpm_pd_send_control(port, PD_CTRL_ACCEPT, TCPC_TX_SOP);
 		port->vdm_sm_running = false;
+		WRITE_ONCE(port->contract_rdo, 0);
 		port->explicit_contract = false;
 		tcpm_ams_finish(port);
 		if (port->pwr_role == TYPEC_SOURCE) {
@@ -6346,6 +6357,7 @@ static void run_state_machine(struct tcpm_port *port)
 		 * as this is not a disconnect.
 		 */
 		tcpm_set_vbus(port, false);
+		WRITE_ONCE(port->contract_rdo, 0);
 		port->explicit_contract = false;
 		/* allow time for Vbus discharge, must be < tSrcSwapStdby */
 		tcpm_set_state(port, PR_SWAP_SRC_SNK_SOURCE_OFF,
@@ -6844,6 +6856,7 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 
 	switch (port->state) {
 	case SNK_TRANSITION_SINK_VBUS:
+		WRITE_ONCE(port->contract_rdo, port->pending_rdo);
 		port->explicit_contract = true;
 		tcpm_set_state(port, SNK_READY, 0);
 		break;
@@ -8822,6 +8835,27 @@ static int tcpm_psy_prop_writeable(struct power_supply *psy,
 
 static const char *tcpm_psy_name_prefix = "tcpm-source-psy-";
 
+/* Only publish a sink request once the source has signalled PS_RDY.
+ * An unsuccessful renegotiation leaves the previous contract intact.
+ */
+static ssize_t contract_rdo_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct tcpm_port *port = power_supply_get_drvdata(psy);
+	u32 rdo = READ_ONCE(port->contract_rdo);
+
+	if (!rdo || READ_ONCE(port->pwr_role) != TYPEC_SINK)
+		return -ENODATA;
+	return sysfs_emit(buf, "0x%08x\n", rdo);
+}
+static DEVICE_ATTR_RO(contract_rdo);
+
+static struct attribute *tcpm_contract_attrs[] = {
+	&dev_attr_contract_rdo.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(tcpm_contract);
+
 static int devm_tcpm_psy_register(struct tcpm_port *port)
 {
 	struct power_supply_config psy_cfg = {};
@@ -8831,6 +8865,7 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 	char *psy_name;
 
 	psy_cfg.drv_data = port;
+	psy_cfg.attr_grp = tcpm_contract_groups;
 	psy_cfg.fwnode = dev_fwnode(port->dev);
 	psy_name = devm_kzalloc(port->dev, psy_name_len, GFP_KERNEL);
 	if (!psy_name)
