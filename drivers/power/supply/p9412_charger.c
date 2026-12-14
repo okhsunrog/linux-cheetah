@@ -115,7 +115,7 @@ static const u8 cheetah_fod_epp[] = {
 	0x8a, 0x33, 0x8d, 0x17, 0x32, 0x11, 0x01, 0x50,
 };
 
-static int p9412_check_epp(struct i2c_client *client, bool preparing)
+static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit_ua)
 {
 	u8 data[8], mode, power;
 	unsigned int mv, ma, temp, status, irq;
@@ -161,7 +161,7 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing)
 	mv = get_unaligned_le16(data + 2);
 	ma = get_unaligned_le16(data + 4);
 	temp = get_unaligned_le16(data + 6);
-	if (mv < 9000 || mv > 10500 || ma > 400 || !temp || temp >= 60) {
+	if (mv < 9000 || mv > 10500 || ma > (limit_ua ? 1050 : 400) || !temp || temp >= 60) {
 		dev_warn_ratelimited(&client->dev, "EPP range: %u mV %u mA %u C\n",
 				     mv, ma, temp);
 		return -ERANGE;
@@ -189,6 +189,11 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing)
 		dev_info_ratelimited(&client->dev, "EPP mode changed to %#x\n", mode);
 		return -EAGAIN;
 	}
+	/* Google p9xxx_check_neg_power selects 1 A for 10 W EPP.
+	 * Preserve the low-load operating point on droop or die heating.
+	 */
+	if (limit_ua)
+		*limit_ua = mv < 9600 || temp >= 55 ? 250000 : 1000000;
 	return 0;
 }
 
@@ -226,7 +231,7 @@ static int p9412_ack_startup_ovc(struct i2c_client *client)
 		return ret < 0 ? ret : -EIO;
 	for (i = 0; i < 5; i++) {
 		msleep(100);
-		ret = p9412_check_epp(client, false);
+		ret = p9412_check_epp(client, false, NULL);
 		if (ret)
 			return ret;
 	}
@@ -252,7 +257,7 @@ static int p9412_prepare_epp(struct i2c_client *client)
 	int ret;
 
 	guard(mutex)(&prepare_lock);
-	ret = p9412_check_epp(client, true);
+	ret = p9412_check_epp(client, true, NULL);
 	if (ret == P9412_STARTUP_OVC)
 		ret = p9412_ack_startup_ovc(client);
 	if (ret)
@@ -268,7 +273,7 @@ static int p9412_prepare_epp(struct i2c_client *client)
 	}
 	if (ret)
 		return ret;
-	return p9412_check_epp(client, false);
+	return p9412_check_epp(client, false, NULL);
 }
 
 static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
@@ -327,7 +332,7 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 		return -EINVAL;
 	}
 
-	ret = p9412_check_epp(client, false);
+	ret = p9412_check_epp(client, false, &val->intval);
 	if (!ret) {
 		ret = p9412_verify_fod(client);
 		if (ret)
@@ -337,7 +342,8 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 	}
 
 	/* A receiver with no field normally NACKs. Only allow a verified load. */
-	val->intval = ret ? 0 : (prop == POWER_SUPPLY_PROP_ONLINE ? 1 : 250000);
+	if (ret || prop == POWER_SUPPLY_PROP_ONLINE)
+		val->intval = !ret;
 	return 0;
 }
 

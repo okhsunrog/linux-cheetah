@@ -246,6 +246,8 @@ struct max77759_charger {
 	unsigned int wcin_absent;
 	unsigned int wcin_skin_level;
 	unsigned int wcin_ilim;
+	unsigned int wcin_step, wcin_ticks, wcin_cc;
+	bool wcin_derated;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
 	/* Thermal limit, THERM_LEVELS = charging off */
@@ -846,6 +848,10 @@ static int __charger_set_mode(struct max77759_charger *chg,
 #define WCIN_TRIAL_CODE		(3 + (WCIN_TRIAL_UA - 125000) / 31250)
 #define WCIN_TRIAL_CC_UA	200000
 #define WCIN_TRIAL_CC_CODE	3
+#define WCIN_EPP_STEPS		8
+#define WCIN_EPP_UA		1000000
+#define WCIN_EPP_CC_CODE	34 /* 2266770 uA */
+#define WCIN_CC_UA(code)	(200000U + ((code) - 3) * 66670U)
 #define WCIN_DTLS_MASK		GENMASK(4, 3)
 #define WCIN_STS		BIT(4)
 #define INPUT_WCIN		MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL
@@ -894,7 +900,8 @@ static unsigned int wcin_limit_code(struct max77759_charger *chg)
 		return 3; /* 125 mA */
 	if (level)
 		return 5; /* 187.5 mA */
-	return WCIN_TRIAL_CODE;
+	/* Three 31.25 mA increments per step, 250 mA to 1 A. */
+	return WCIN_TRIAL_CODE + 3 * chg->wcin_step;
 }
 
 static int wcin_set_limit(struct max77759_charger *chg)
@@ -904,8 +911,15 @@ static int wcin_set_limit(struct max77759_charger *chg)
 
 	if (!code)
 		return -EBUSY;
-	if (code == chg->wcin_ilim)
-		return 0;
+	if (code == chg->wcin_ilim) {
+		unsigned int actual;
+
+		ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_10,
+					   &actual);
+		if (ret)
+			return ret;
+		return (actual & WCIN_ILIM_MASK) == code ? 0 : -EIO;
+	}
 	ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_10, WCIN_ILIM_MASK, code);
 	if (!ret)
 		chg->wcin_ilim = code;
@@ -953,10 +967,22 @@ static int wcin_stop(struct max77759_charger *chg)
 
 	for (i = 0; i < 3; i++) {
 		off = wcin_mode(chg, MAX77759_CHGR_MODE_OFF);
-		restore = wcin_route(chg, false);
+		/* Do not transfer an EPP-only battery current to CHGIN. */
+		if (!off && chg->wcin_charging) {
+			restore = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
+					     MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC,
+					     WCIN_TRIAL_CC_CODE);
+			if (restore)
+				continue;
+		}
+		restore = off ? off : wcin_route(chg, false);
 		if (!off && !restore) {
 			chg->wcin_selected = false;
 			chg->wcin_ilim = 0;
+			chg->wcin_step = 0;
+			chg->wcin_ticks = 0;
+			chg->wcin_derated = false;
+			chg->wcin_cc = 0;
 			if (chg->wcin_charging) {
 				chg->wcin_charging = false;
 				/* The guard may have changed tiers during the trial. */
@@ -1009,9 +1035,18 @@ static void charger_apply_limits(struct max77759_charger *chg)
 	bool inhibit = chg->guard_inhibit || level >= THERM_LEVELS ||
 		       chg->limit_hold || chg->user_hold;
 
-	if (chg->wcin_charging)
-		set_fast_charge_current_cap(chg, min(chg->base_cc_ua, WCIN_TRIAL_CC_UA));
-	else if (level && level < THERM_LEVELS &&
+	/* Only the verified EPP worker may raise WCIN battery current.
+	 * A tighter battery vote takes effect immediately, even between ticks.
+	 */
+	if (chg->wcin_charging) {
+		if (inhibit || READ_ONCE(chg->guard_cc_ua) < WCIN_CC_UA(chg->wcin_cc) ||
+		    (level && chg->wcin_cc > WCIN_TRIAL_CC_CODE)) {
+			chg->inhibit = inhibit;
+			if (wcin_stop(chg))
+				chg->wcin_blocked = true;
+		}
+		return;
+	} else if (level && level < THERM_LEVELS &&
 	    THERM_MAIN_UA(level) < chg->base_cc_ua)
 		set_fast_charge_current_cap(chg, THERM_MAIN_UA(level));
 	else
@@ -1020,9 +1055,7 @@ static void charger_apply_limits(struct max77759_charger *chg)
 	if (chg->inhibit == inhibit)
 		return;
 	chg->inhibit = inhibit;
-	if (chg->wcin_charging && inhibit)
-		wcin_stop(chg);
-	else if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+	if (chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
 		charger_write_mode(chg, chg->mode);
 }
 
@@ -1406,8 +1439,13 @@ static int wcin_environment(struct max77759_charger *chg, bool charge)
 		return -ERANGE;
 	if (charge) {
 		struct power_supply *battery;
+		int max_ua = 300000;
 
-		if (uv < 3500000 || uv >= 4150000 || ua > 300000)
+		scoped_guard(mutex, &chg->lock) {
+			if (chg->wcin_charging && chg->wcin_auto)
+				max_ua = WCIN_CC_UA(chg->wcin_cc) + 100000;
+		}
+		if (uv < 3500000 || uv >= 4150000 || ua > max_ua)
 			return -ERANGE;
 		battery = power_supply_get_by_name(guard_psy);
 		if (!battery)
@@ -1439,7 +1477,24 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 	power_supply_put(rx);
 	if (ret)
 		return ret;
-	return val.intval >= WCIN_TRIAL_UA ? 0 : -EAGAIN;
+	if (val.intval < WCIN_TRIAL_UA)
+		return -EAGAIN;
+
+	guard(mutex)(&chg->lock);
+	if (chg->wcin_auto && chg->wcin_selected) {
+		/* Do not oscillate back to full load on a marginal link. */
+		if (val.intval < WCIN_EPP_UA)
+			chg->wcin_derated = true;
+		if (chg->wcin_derated || chg->wcin_skin_level || chg->therm_level) {
+			chg->wcin_ticks = 0;
+			chg->wcin_step = 0;
+		} else if (chg->wcin_charging && chg->wcin_step < WCIN_EPP_STEPS &&
+			   ++chg->wcin_ticks >= 5) {
+			chg->wcin_ticks = 0;
+			chg->wcin_step++;
+		}
+	}
+	return 0;
 }
 
 static int wcin_check_input(struct max77759_charger *chg, bool running)
@@ -1521,7 +1576,7 @@ static int wcin_start(struct max77759_charger *chg)
  */
 static int wcin_charge_step(struct max77759_charger *chg)
 {
-	unsigned int cv, cc, mode;
+	unsigned int cv, cc, mode, target, cap;
 	int ret;
 
 	lockdep_assert_held(&chg->lock);
@@ -1537,6 +1592,7 @@ static int wcin_charge_step(struct max77759_charger *chg)
 		return -ERANGE;
 
 	if (!chg->wcin_charging) {
+		chg->wcin_cc = WCIN_TRIAL_CC_CODE;
 		chg->wcin_charging = true;
 		ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
 				 MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, WCIN_TRIAL_CC_CODE);
@@ -1548,13 +1604,35 @@ static int wcin_charge_step(struct max77759_charger *chg)
 	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_02, &cc);
 	if (ret)
 		return ret;
-	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, cc) != WCIN_TRIAL_CC_CODE)
+	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, cc) != chg->wcin_cc)
 		return -EIO;
 	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00, &mode);
 	if (ret)
 		return ret;
-	return FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode) ==
-		MAX77759_CHGR_MODE_CHG_BUCK_ON ? 0 : -EIO;
+	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode) !=
+	    MAX77759_CHGR_MODE_CHG_BUCK_ON)
+		return -EIO;
+
+	/* Verify the old setting first. Never round up a battery ceiling. */
+	/* The board's fixed 0.3 C fallback predates step charging.
+	 * Only automatic EPP with a live profile can exceed that fallback.
+	 */
+	cap = READ_ONCE(chg->guard_cc_ua);
+	if (!chg->wcin_auto)
+		cap = min(cap, chg->base_cc_ua);
+	target = WCIN_TRIAL_CC_CODE + chg->wcin_step *
+		 (WCIN_EPP_CC_CODE - WCIN_TRIAL_CC_CODE) / WCIN_EPP_STEPS;
+	if (chg->therm_level || chg->wcin_skin_level)
+		target = WCIN_TRIAL_CC_CODE;
+	while (target > WCIN_TRIAL_CC_CODE && WCIN_CC_UA(target) > cap)
+		target--;
+	if (target == chg->wcin_cc)
+		return 0;
+	ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
+			 MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, target);
+	if (!ret)
+		chg->wcin_cc = target;
+	return ret;
 }
 
 /* One synchronous trial. The original "1" request stays buck-only. */
@@ -1784,6 +1862,17 @@ static ssize_t wcin_state_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(wcin_state);
 
+static ssize_t wcin_input_limit_ua_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+
+	guard(mutex)(&chg->lock);
+	return sysfs_emit(buf, "%u\n", chg->wcin_ilim ?
+			  125000U + (chg->wcin_ilim - 3) * 31250U : 0);
+}
+static DEVICE_ATTR_RO(wcin_input_limit_ua);
+
 static ssize_t wcin_auto_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct max77759_charger *chg = dev_get_drvdata(dev);
@@ -1855,6 +1944,7 @@ static struct attribute *max77759_charger_attrs[] = {
 	&dev_attr_droop_test.attr,
 	&dev_attr_wcin_test.attr,
 	&dev_attr_wcin_state.attr,
+	&dev_attr_wcin_input_limit_ua.attr,
 	&dev_attr_wcin_auto.attr,
 	NULL
 };
