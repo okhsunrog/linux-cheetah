@@ -247,6 +247,10 @@ struct max77759_charger {
 	unsigned int wcin_skin_level;
 	unsigned int wcin_ilim;
 	unsigned int wcin_step, wcin_ticks, wcin_cc;
+	unsigned int wcin_pi_level;
+	unsigned long wcin_pi_next;
+	int wcin_integral;
+	bool wcin_pi_active;
 	unsigned int wcin_previous_cc;
 	unsigned long wcin_settle_until, wcin_resume_after;
 	bool wcin_cooling;
@@ -903,33 +907,78 @@ static int wcin_write(struct max77759_charger *chg, unsigned int reg,
 	return (actual & mask) == value ? 0 : -EIO;
 }
 
-/* Same trips and 2 C hysteresis as thermal-skin-policy.dtso. Sample the
+/* CP4A charging skin trips and release temperatures. Sample the
  * virtual sensor during each check rather than waiting for its 5-10 s poll.
  * The thermal core and userspace can always request a stricter ceiling.
  */
 static unsigned int wcin_skin_level(unsigned int old, int mc)
 {
-	if (mc >= 47000 || (old >= 26 && mc >= 45000))
+	if (mc >= 47000 || (old >= 26 && mc >= 45100))
 		return 26;
-	if (mc >= 45000 || (old >= 19 && mc >= 43000))
+	if (mc >= 45000 || (old >= 19 && mc >= 43100))
 		return 19;
-	if (mc >= 41000 || (old >= 1 && mc >= 39000))
+	if (mc >= 41000 || (old >= 1 && mc >= 36100))
 		return 1;
 	return 0;
 }
 
+/* CP4A VIRTUAL-SKIN-CHARGE PI loop in milli-Celsius and microwatts.
+ * The kernel thermal zones still apply independently. Unlike Android's
+ * HAL we have no synchronized PARTIAL_SYSTEM_POWER vote here.
+ */
+static void wcin_update_budget(struct max77759_charger *chg, int mc)
+{
+	static const int power_mw[] = {
+		3660, 3503, 3349, 3200, 3056, 2915, 2779, 2647, 2519,
+		2396, 2277, 2162, 2051, 1945, 1843, 1745, 1651, 1562,
+		1477, 1396, 1319, 1247, 1179, 1115, 1055, 1000,
+	};
+	int err, budget;
+	unsigned int target;
+
+	if (mc < 33100 || (!chg->wcin_pi_active && mc < 35000)) {
+		chg->wcin_pi_active = false;
+		chg->wcin_pi_level = 0;
+		return;
+	}
+	if (!chg->wcin_pi_active) {
+		chg->wcin_pi_active = true;
+		chg->wcin_integral = 1383000;
+	} else if (time_before(jiffies, chg->wcin_pi_next)) {
+		return;
+	}
+	chg->wcin_pi_next = jiffies + msecs_to_jiffies(7000);
+	err = 41000 - mc;
+	if ((err < 0 && chg->wcin_pi_level < 25) ||
+	    (err > 0 && err < 8000 && chg->wcin_pi_level))
+		chg->wcin_integral = clamp(chg->wcin_integral + 27 * err, -1383000, 1383000);
+	budget = (2383000 + 213 * err + chg->wcin_integral) / 1000;
+	for (target = 0; target < 25 && budget < power_mw[target]; target++)
+		;
+	if (target > chg->wcin_pi_level)
+		chg->wcin_pi_level++;
+	else if (target < chg->wcin_pi_level)
+		chg->wcin_pi_level--;
+}
+
+static unsigned int wcin_level(struct max77759_charger *chg)
+{
+	return max(chg->therm_level, max(chg->wcin_skin_level, chg->wcin_pi_level));
+}
+
 static unsigned int wcin_limit_code(struct max77759_charger *chg)
 {
-	unsigned int level = max(chg->therm_level, chg->wcin_skin_level);
+	unsigned int level = wcin_level(chg);
+	unsigned int code = WCIN_TRIAL_CODE + 3 * chg->wcin_step;
 
 	if (level >= THERM_LEVELS)
 		return 0; /* disconnect, never write this as an input limit */
-	if (level >= 19)
-		return 3; /* 125 mA */
+	/* CP4A google,mdis-out0-limits second half: 1100 to 400 mA.
+	 * Quantize down to a MAX77759 selector as in Google's driver.
+	 */
 	if (level)
-		return 5; /* 187.5 mA */
-	/* Three 31.25 mA increments per step, 250 mA to 1 A. */
-	return WCIN_TRIAL_CODE + 3 * chg->wcin_step;
+		code = min(code, 3U + (1100000U - 28000U * level - 125000U) / 31250U);
+	return code;
 }
 
 static int wcin_set_limit(struct max77759_charger *chg)
@@ -1070,7 +1119,7 @@ static void charger_apply_limits(struct max77759_charger *chg)
 	 */
 	if (chg->wcin_charging) {
 		if (inhibit || READ_ONCE(chg->guard_cc_ua) < WCIN_CC_UA(chg->wcin_cc) ||
-		    (level && chg->wcin_cc > WCIN_TRIAL_CC_CODE)) {
+		    (level && wcin_set_limit(chg))) {
 			chg->inhibit = inhibit;
 			if (wcin_stop(chg))
 				chg->wcin_blocked = true;
@@ -1470,10 +1519,12 @@ static int wcin_environment(struct max77759_charger *chg, bool charge)
 	ret = thermal_zone_get_temp(zone, &skin);
 	if (ret)
 		return ret;
-	if (skin < 5000)
+	if (skin < 5000 || skin > 150000)
 		return -ERANGE;
 	scoped_guard(mutex, &chg->lock) {
 		chg->wcin_skin_level = wcin_skin_level(chg->wcin_skin_level, skin);
+		if (chg->wcin_auto)
+			wcin_update_budget(chg, skin);
 		if (!wcin_limit_code(chg))
 			return -EBUSY;
 	}
@@ -1560,7 +1611,7 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 		}
 		if (chg->wcin_cooling && !time_before(jiffies, chg->wcin_resume_after))
 			chg->wcin_cooling = false;
-		if (chg->wcin_derated || chg->wcin_skin_level || chg->therm_level) {
+		if (chg->wcin_derated) {
 			chg->wcin_ticks = 0;
 			chg->wcin_step = 0;
 		} else if (!chg->wcin_cooling && chg->wcin_charging &&
@@ -1701,8 +1752,8 @@ static int wcin_charge_step(struct max77759_charger *chg)
 	cap = min(READ_ONCE(chg->guard_cc_ua), chg->base_cc_ua);
 	target = WCIN_TRIAL_CC_CODE + chg->wcin_step *
 		 (WCIN_EPP_CC_CODE - WCIN_TRIAL_CC_CODE) / WCIN_EPP_STEPS;
-	if (chg->therm_level || chg->wcin_skin_level)
-		target = WCIN_TRIAL_CC_CODE;
+	if (wcin_level(chg))
+		cap = min(cap, (unsigned int)THERM_MAIN_UA(wcin_level(chg)));
 	while (target > WCIN_TRIAL_CC_CODE && WCIN_CC_UA(target) > cap)
 		target--;
 	if (target == chg->wcin_cc)
