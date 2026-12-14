@@ -244,6 +244,8 @@ struct max77759_charger {
 	bool wcin_irq_wake;
 	unsigned int wcin_samples;
 	unsigned int wcin_absent;
+	unsigned int wcin_skin_level;
+	unsigned int wcin_ilim;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
 	/* Thermal limit, THERM_LEVELS = charging off */
@@ -867,6 +869,49 @@ static int wcin_write(struct max77759_charger *chg, unsigned int reg,
 	return (actual & mask) == value ? 0 : -EIO;
 }
 
+/* Same trips and 2 C hysteresis as thermal-skin-policy.dtso. Sample the
+ * virtual sensor during each check rather than waiting for its 5-10 s poll.
+ * The thermal core and userspace can always request a stricter ceiling.
+ */
+static unsigned int wcin_skin_level(unsigned int old, int mc)
+{
+	if (mc >= 47000 || (old >= 26 && mc >= 45000))
+		return 26;
+	if (mc >= 45000 || (old >= 19 && mc >= 43000))
+		return 19;
+	if (mc >= 41000 || (old >= 1 && mc >= 39000))
+		return 1;
+	return 0;
+}
+
+static unsigned int wcin_limit_code(struct max77759_charger *chg)
+{
+	unsigned int level = max(chg->therm_level, chg->wcin_skin_level);
+
+	if (level >= THERM_LEVELS)
+		return 0; /* disconnect, never write this as an input limit */
+	if (level >= 19)
+		return 3; /* 125 mA */
+	if (level)
+		return 5; /* 187.5 mA */
+	return WCIN_TRIAL_CODE;
+}
+
+static int wcin_set_limit(struct max77759_charger *chg)
+{
+	unsigned int code = wcin_limit_code(chg);
+	int ret;
+
+	if (!code)
+		return -EBUSY;
+	if (code == chg->wcin_ilim)
+		return 0;
+	ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_10, WCIN_ILIM_MASK, code);
+	if (!ret)
+		chg->wcin_ilim = code;
+	return ret;
+}
+
 static int wcin_route(struct max77759_charger *chg, bool enable)
 {
 	unsigned int prot = MAX77759_CHGR_REG_CHG_CNFG_06_CHGPROT;
@@ -874,8 +919,7 @@ static int wcin_route(struct max77759_charger *chg, bool enable)
 
 	ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_06, prot, prot);
 	if (!ret && enable)
-		ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_10,
-				 WCIN_ILIM_MASK, WCIN_TRIAL_CODE);
+		ret = wcin_set_limit(chg);
 	if (!ret)
 		ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_12,
 				 INPUT_MASK, enable ? INPUT_WCIN : INPUT_CHGIN);
@@ -912,6 +956,7 @@ static int wcin_stop(struct max77759_charger *chg)
 		restore = wcin_route(chg, false);
 		if (!off && !restore) {
 			chg->wcin_selected = false;
+			chg->wcin_ilim = 0;
 			if (chg->wcin_charging) {
 				chg->wcin_charging = false;
 				/* The guard may have changed tiers during the trial. */
@@ -1335,25 +1380,30 @@ static DEVICE_ATTR_WO(droop_test);
 static int guard_read(int *decic, int *uv, int *ua);
 
 /* An independent temperature check on every sample, including before enable. */
-static int wcin_environment(struct max77759_charger *chg, bool charge, bool starting)
+static int wcin_environment(struct max77759_charger *chg, bool charge)
 {
 	struct thermal_zone_device *zone;
 	union power_supply_propval val;
-	int ret, coil, batt, uv, ua;
+	int ret, skin, batt, uv, ua;
 
-	zone = thermal_zone_get_zone_by_name("qi-thermal");
+	zone = thermal_zone_get_zone_by_name("virtual-skin-charge");
 	if (IS_ERR(zone))
 		return PTR_ERR(zone);
-	ret = thermal_zone_get_temp(zone, &coil);
+	ret = thermal_zone_get_temp(zone, &skin);
 	if (ret)
 		return ret;
+	if (skin < 5000)
+		return -ERANGE;
+	scoped_guard(mutex, &chg->lock) {
+		chg->wcin_skin_level = wcin_skin_level(chg->wcin_skin_level, skin);
+		if (!wcin_limit_code(chg))
+			return -EBUSY;
+	}
 	ret = guard_read(&batt, &uv, &ua);
 	if (ret)
 		return ret;
-	if (coil < 5000 || coil >= 42000 || batt < 100 || batt >= 400)
+	if (batt < 100 || batt >= 400)
 		return -ERANGE;
-	if (starting && coil >= 40000)
-		return -EAGAIN;
 	if (charge) {
 		struct power_supply *battery;
 
@@ -1379,7 +1429,7 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 	struct power_supply *rx;
 	int ret;
 
-	ret = wcin_environment(chg, charge, false);
+	ret = wcin_environment(chg, charge);
 	if (ret)
 		return ret;
 	rx = power_supply_get_by_name("p9412-wireless");
@@ -1398,7 +1448,7 @@ static int wcin_check_input(struct max77759_charger *chg, bool running)
 	int ret;
 
 	lockdep_assert_held(&chg->lock);
-	if (chg->otg_stopped || chg->bypass || chg->therm_level ||
+	if (chg->otg_stopped || chg->bypass || chg->therm_level >= THERM_LEVELS ||
 	    chg->guard_inhibit || !READ_ONCE(temp_guard) || READ_ONCE(chg->guard_no_reading) ||
 	    chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON)
 		return -EBUSY;
@@ -1425,8 +1475,9 @@ static int wcin_check_input(struct max77759_charger *chg, bool running)
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_02, &details);
 	if (ret)
 		return ret;
-	return (details & WCIN_STS) &&
-	       !(details & MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS) ? 0 : -ENOLINK;
+	if (!(details & WCIN_STS) || (details & MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS))
+		return -ENOLINK;
+	return wcin_set_limit(chg);
 }
 
 static int wcin_start(struct max77759_charger *chg)
@@ -1648,7 +1699,7 @@ static void wcin_work_item(struct work_struct *work)
 			if (++chg->wcin_samples < 6)
 				goto out;
 		}
-		ret = wcin_environment(chg, true, true);
+		ret = wcin_environment(chg, true);
 		if (ret) {
 			delay = 2000;
 			goto out;
