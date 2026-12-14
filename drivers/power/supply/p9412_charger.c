@@ -192,8 +192,16 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit
 	/* Google p9xxx_check_neg_power selects 1 A for 10 W EPP.
 	 * Preserve the low-load operating point on droop or die heating.
 	 */
-	if (limit_ua)
-		*limit_ua = mv < 9600 || temp >= 55 ? 250000 : 1000000;
+	if (limit_ua) {
+		if (mv < 9600 || temp >= 55)
+			*limit_ua = 250000;
+		else if (temp >= 54)
+			*limit_ua = 625000;
+		else if (temp >= 53)
+			*limit_ua = 812500;
+		else
+			*limit_ua = 1000000;
+	}
 	return 0;
 }
 

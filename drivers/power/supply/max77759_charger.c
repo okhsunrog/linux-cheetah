@@ -247,6 +247,9 @@ struct max77759_charger {
 	unsigned int wcin_skin_level;
 	unsigned int wcin_ilim;
 	unsigned int wcin_step, wcin_ticks, wcin_cc;
+	unsigned int wcin_previous_cc;
+	unsigned long wcin_settle_until, wcin_resume_after;
+	bool wcin_cooling;
 	bool wcin_derated;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
@@ -983,6 +986,8 @@ static int wcin_stop(struct max77759_charger *chg)
 			chg->wcin_ticks = 0;
 			chg->wcin_derated = false;
 			chg->wcin_cc = 0;
+			chg->wcin_previous_cc = 0;
+			chg->wcin_cooling = false;
 			if (chg->wcin_charging) {
 				chg->wcin_charging = false;
 				/* The guard may have changed tiers during the trial. */
@@ -1442,11 +1447,23 @@ static int wcin_environment(struct max77759_charger *chg, bool charge)
 		int max_ua = 300000;
 
 		scoped_guard(mutex, &chg->lock) {
-			if (chg->wcin_charging && chg->wcin_auto)
+			if (chg->wcin_charging && chg->wcin_auto) {
 				max_ua = WCIN_CC_UA(chg->wcin_cc) + 100000;
+				/* The gauge can still report the last conversion after
+				 * both PMIC current limits have read back lower.
+				 */
+				if (chg->wcin_previous_cc && ua > max_ua &&
+				    time_before(jiffies, chg->wcin_settle_until))
+					max_ua = WCIN_CC_UA(chg->wcin_previous_cc) + 100000;
+				else
+					chg->wcin_previous_cc = 0;
+			}
 		}
-		if (uv < 3500000 || uv >= 4150000 || ua > max_ua)
+		if (uv < 3500000 || uv >= 4150000 || ua > max_ua) {
+			dev_info(chg->dev, "WCIN battery %d uV %d uA, ceiling %d uA\n",
+				 uv, ua, max_ua);
 			return -ERANGE;
+		}
 		battery = power_supply_get_by_name(guard_psy);
 		if (!battery)
 			return -ENODEV;
@@ -1482,13 +1499,27 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 
 	guard(mutex)(&chg->lock);
 	if (chg->wcin_auto && chg->wcin_selected) {
-		/* Do not oscillate back to full load on a marginal link. */
-		if (val.intval < WCIN_EPP_UA)
+		unsigned int ceiling = (min(val.intval, WCIN_EPP_UA) - WCIN_TRIAL_UA) / 93750;
+
+		/* A marginal link stays at the baseline until detach. For
+		 * intermediate thermal votes, require 30 s at a higher
+		 * ceiling before trying the next step.
+		 */
+		if (!ceiling)
 			chg->wcin_derated = true;
+		if (ceiling < WCIN_EPP_STEPS && ceiling <= chg->wcin_step) {
+			chg->wcin_step = ceiling;
+			chg->wcin_ticks = 0;
+			chg->wcin_cooling = true;
+			chg->wcin_resume_after = jiffies + msecs_to_jiffies(30000);
+		}
+		if (chg->wcin_cooling && !time_before(jiffies, chg->wcin_resume_after))
+			chg->wcin_cooling = false;
 		if (chg->wcin_derated || chg->wcin_skin_level || chg->therm_level) {
 			chg->wcin_ticks = 0;
 			chg->wcin_step = 0;
-		} else if (chg->wcin_charging && chg->wcin_step < WCIN_EPP_STEPS &&
+		} else if (!chg->wcin_cooling && chg->wcin_charging &&
+			   chg->wcin_step < ceiling &&
 			   ++chg->wcin_ticks >= 5) {
 			chg->wcin_ticks = 0;
 			chg->wcin_step++;
@@ -1630,8 +1661,13 @@ static int wcin_charge_step(struct max77759_charger *chg)
 		return 0;
 	ret = wcin_write(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
 			 MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, target);
-	if (!ret)
+	if (!ret) {
+		if (target < chg->wcin_cc && !chg->wcin_previous_cc) {
+			chg->wcin_previous_cc = chg->wcin_cc;
+			chg->wcin_settle_until = jiffies + msecs_to_jiffies(1000);
+		}
 		chg->wcin_cc = target;
+	}
 	return ret;
 }
 
