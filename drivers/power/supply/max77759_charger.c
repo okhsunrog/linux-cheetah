@@ -1906,7 +1906,7 @@ stop:
 		chg->wcin_blocked = fault || ret != -EBUSY;
 		if (wcin_stop(chg))
 			chg->wcin_blocked = true;
-		check_ept = chg->wcin_blocked && !chg->wcin_selected && ret != -ENOLINK;
+		check_ept = chg->wcin_blocked && !chg->wcin_selected;
 		dev_info(chg->dev, "WCIN stopped: %d, blocked=%d\n", ret, chg->wcin_blocked);
 	}
 	if (check_ept)
@@ -2219,6 +2219,10 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *data)
 	if (evt == PSY_EVENT_PROP_CHANGED && READ_ONCE(chg->guard_no_reading) &&
 	    !strcmp(psy->desc->name, guard_psy))
 		mod_delayed_work(system_freezable_wq, &chg->guard_work, 0);
+
+	if (evt == PSY_EVENT_PROP_CHANGED && READ_ONCE(chg->wcin_auto) &&
+	    !strcmp(psy->desc->name, "p9412-wireless"))
+		mod_delayed_work(system_freezable_wq, &chg->wcin_work, 0);
 
 	if (!strnstr(psy->desc->name, psy_name, strlen(psy_name)) ||
 	    evt != PSY_EVENT_PROP_CHANGED)
