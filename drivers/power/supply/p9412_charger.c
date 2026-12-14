@@ -244,17 +244,13 @@ static int p9412_verify_fod(struct i2c_client *client)
 	return memcmp(data, cheetah_fod_epp, sizeof(data)) ? -ENODATA : 0;
 }
 
-/* Explicit, one-shot calibration. Reading telemetry never writes a register. */
-static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
-				 const char *buf, size_t count)
+/* Only a pre-load request can change the calibration. */
+static int p9412_prepare_epp(struct i2c_client *client)
 {
 	static DEFINE_MUTEX(prepare_lock);
-	struct i2c_client *client = to_i2c_client(dev);
 	u8 msg[2 + sizeof(cheetah_fod_epp)];
 	int ret;
 
-	if (!sysfs_streq(buf, "1"))
-		return -EINVAL;
 	guard(mutex)(&prepare_lock);
 	ret = p9412_check_epp(client, true);
 	if (ret == P9412_STARTUP_OVC)
@@ -272,21 +268,64 @@ static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *at
 	}
 	if (ret)
 		return ret;
-	ret = p9412_check_epp(client, false);
+	return p9412_check_epp(client, false);
+}
+
+static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	ret = p9412_prepare_epp(to_i2c_client(dev));
 	if (ret)
 		return ret;
 	return count;
 }
 static DEVICE_ATTR_WO(prepare_epp);
 
+/* Internal request from the input selector. Do not expose a writable
+ * ONLINE attribute: disconnecting a load is the selector's responsibility.
+ */
+static int p9412_set_property(struct power_supply *psy, enum power_supply_property prop,
+			      const union power_supply_propval *val)
+{
+	if (prop != POWER_SUPPLY_PROP_ONLINE || val->intval != 1)
+		return -EINVAL;
+	return p9412_prepare_epp(power_supply_get_drvdata(psy));
+}
+
 static int p9412_get_property(struct power_supply *psy, enum power_supply_property prop,
 			      union power_supply_propval *val)
 {
 	struct i2c_client *client = power_supply_get_drvdata(psy);
+	u8 data[2];
 	int ret;
 
-	if (prop != POWER_SUPPLY_PROP_CURRENT_MAX)
+	switch (prop) {
+	case POWER_SUPPLY_PROP_PRESENT:
+		ret = p9412_read(client, P9412_CHIP_ID, data, 2);
+		if (ret && ret != -ENXIO)
+			return ret;
+		val->intval = !ret && get_unaligned_le16(data) == P9412_EXPECTED_ID;
+		return 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+	case POWER_SUPPLY_PROP_TEMP:
+		ret = p9412_read(client, prop == POWER_SUPPLY_PROP_VOLTAGE_NOW ? 0x42 :
+				  prop == POWER_SUPPLY_PROP_CURRENT_NOW ? 0x44 : 0x46, data, 2);
+		if (ret)
+			return ret == -ENXIO ? -ENODATA : ret;
+		val->intval = get_unaligned_le16(data) *
+			      (prop == POWER_SUPPLY_PROP_TEMP ? 10 : 1000);
+		return 0;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_ONLINE:
+		break;
+	default:
 		return -EINVAL;
+	}
 
 	ret = p9412_check_epp(client, false);
 	if (!ret) {
@@ -298,11 +337,16 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 	}
 
 	/* A receiver with no field normally NACKs. Only allow a verified load. */
-	val->intval = ret ? 0 : 250000;
+	val->intval = ret ? 0 : (prop == POWER_SUPPLY_PROP_ONLINE ? 1 : 250000);
 	return 0;
 }
 
 static const enum power_supply_property p9412_props[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 };
 
@@ -312,6 +356,7 @@ static const struct power_supply_desc p9412_desc = {
 	.properties = p9412_props,
 	.num_properties = ARRAY_SIZE(p9412_props),
 	.get_property = p9412_get_property,
+	.set_property = p9412_set_property,
 };
 
 
