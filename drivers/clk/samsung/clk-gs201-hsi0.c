@@ -272,7 +272,7 @@ const struct dev_pm_ops gs201_cmu_pm_ops = {
 	SET_LATE_SYSTEM_SLEEP_PM_OPS(gs201_hsi0_sleep, gs201_hsi0_wake)
 };
 
-int __init gs201_hsi0_probe(struct platform_device *pdev,
+int gs201_hsi0_probe(struct platform_device *pdev,
 				  const struct samsung_cmu_info *cmu)
 {
 	struct device *dev = &pdev->dev;

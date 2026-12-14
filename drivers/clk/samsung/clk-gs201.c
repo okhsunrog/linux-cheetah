@@ -2237,12 +2237,15 @@ CLK_OF_DECLARE(gs201_cmu_misc, "google,gs201-cmu-misc",
 #define CLK_CON_GAT_GOUT_BLK_APM_UID_APM_USI1_UART_IPCLKPORT_PCLK		0x20b0
 #define CLK_CON_GAT_GOUT_BLK_APM_UID_RSTNSYNC_CLK_APM_USI1_UART_IPCLKPORT_CLK	0x2100
 
-PNAME(mout_apm_func_p)		= { "oscclk", "mout_apm_funcsrc",
+/* Platform CMUs may defer past free_initmem() while waiting for supplies. */
+#define GS201_PNAME(x) static const char * const x[]
+
+GS201_PNAME(mout_apm_func_p)		= { "oscclk", "mout_apm_funcsrc",
 				    "pad_clk_apm", "oscclk" };
-PNAME(mout_apm_funcsrc_p)	= { "pll_alv_div2_apm", "pll_alv_div4_apm",
+GS201_PNAME(mout_apm_funcsrc_p)	= { "pll_alv_div2_apm", "pll_alv_div4_apm",
 				    "pll_alv_div16_apm", "pll_alv_div8_apm" };
 
-static const struct samsung_fixed_rate_clock apm_fixed_clks[] __initconst = {
+static const struct samsung_fixed_rate_clock apm_fixed_clks[] = {
 	FRATE(CLK_APM_PLL_DIV2_APM, "pll_alv_div2_apm", NULL, 0, 394000000),
 	FRATE(CLK_APM_PLL_DIV4_APM, "pll_alv_div4_apm", NULL, 0, 197000000),
 	FRATE(CLK_APM_PLL_DIV8_APM, "pll_alv_div8_apm", NULL, 0, 99000000),
@@ -2250,20 +2253,20 @@ static const struct samsung_fixed_rate_clock apm_fixed_clks[] __initconst = {
 	FRATE(CLK_APM_PAD_CLK_APM, "pad_clk_apm", NULL, 0, 100000000),
 };
 
-static const struct samsung_mux_clock apm_mux_clks[] __initconst = {
+static const struct samsung_mux_clock apm_mux_clks[] = {
 	MUX_F(CLK_MOUT_APM_FUNC, "mout_apm_func", mout_apm_func_p,
 	      CLK_CON_MUX_MUX_CLKCMU_APM_FUNC, 0, 2, 0, CLK_MUX_READ_ONLY),
 	MUX_F(CLK_MOUT_APM_FUNCSRC, "mout_apm_funcsrc", mout_apm_funcsrc_p,
 	      CLK_CON_MUX_MUX_CLKCMU_APM_FUNCSRC, 0, 2, 0, CLK_MUX_READ_ONLY),
 };
 
-static const struct samsung_div_clock apm_div_clks[] __initconst = {
+static const struct samsung_div_clock apm_div_clks[] = {
 	DIV_F(CLK_DOUT_APM_USI1_UART, "dout_apm_usi1_uart", "gout_apm_func",
 	      CLK_CON_DIV_DIV_CLK_APM_USI1_UART, 0, 7, 0,
 	      CLK_DIVIDER_READ_ONLY),
 };
 
-static const struct samsung_gate_clock apm_gate_clks[] __initconst = {
+static const struct samsung_gate_clock apm_gate_clks[] = {
 	/* The APM's own bus clock: never gate it, whatever the gate mode */
 	GATE(CLK_GOUT_APM_FUNC, "gout_apm_func", "mout_apm_func",
 	     CLK_CON_GAT_GATE_CLKCMU_APM_FUNC, 21, CLK_IS_CRITICAL, 0),
@@ -2281,7 +2284,7 @@ static const struct samsung_gate_clock apm_gate_clks[] __initconst = {
 	     21, 0, 0),
 };
 
-static const struct samsung_cmu_info apm_cmu_info __initconst = {
+static const struct samsung_cmu_info apm_cmu_info = {
 	.mux_clks		= apm_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(apm_mux_clks),
 	.div_clks		= apm_div_clks,
@@ -2319,7 +2322,7 @@ static const struct samsung_cmu_info apm_cmu_info __initconst = {
 #define QCH_CON_SLH_AXI_MI_P_DISP_QCH						0x301c
 #define QCH_CON_SYSREG_DISP_QCH							0x3020
 
-static const unsigned long disp_clk_regs[] __initconst = {
+static const unsigned long disp_clk_regs[] = {
 	PLL_CON0_MUX_CLKCMU_DISP_NOC_USER,
 	PLL_CON1_MUX_CLKCMU_DISP_NOC_USER,
 	DISP_CMU_DISP_CONTROLLER_OPTION,
@@ -2343,19 +2346,19 @@ static const unsigned long disp_clk_regs[] __initconst = {
 };
 
 /* List of parent clocks for Muxes in CMU_DISP */
-PNAME(mout_disp_noc_user_p)	= { "oscclk", "dout_cmu_disp_noc" };
+GS201_PNAME(mout_disp_noc_user_p)	= { "oscclk", "dout_cmu_disp_noc" };
 
-static const struct samsung_mux_clock disp_mux_clks[] __initconst = {
+static const struct samsung_mux_clock disp_mux_clks[] = {
 	MUX(CLK_MOUT_DISP_NOC_USER, "mout_disp_noc_user",
 	    mout_disp_noc_user_p, PLL_CON0_MUX_CLKCMU_DISP_NOC_USER, 4, 1),
 };
 
-static const struct samsung_div_clock disp_div_clks[] __initconst = {
+static const struct samsung_div_clock disp_div_clks[] = {
 	DIV(CLK_DOUT_DISP_NOCP, "dout_disp_nocp", "mout_disp_noc_user",
 	    CLK_CON_DIV_DIV_CLK_DISP_NOCP, 0, 3),
 };
 
-static const struct samsung_gate_clock disp_gate_clks[] __initconst = {
+static const struct samsung_gate_clock disp_gate_clks[] = {
 	GATE(CLK_GOUT_DISP_PCLK, "gout_disp_disp_pclk",
 	     "dout_disp_nocp",
 	     CLK_CON_GAT_CLK_BLK_DISP_UID_DISP_CMU_DISP_IPCLKPORT_PCLK, 21, CLK_IS_CRITICAL, 0),
@@ -2388,7 +2391,7 @@ static const struct samsung_gate_clock disp_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_DISP_UID_SYSREG_DISP_IPCLKPORT_PCLK, 21, 0, 0),
 };
 
-static const struct samsung_cmu_info disp_cmu_info __initconst = {
+static const struct samsung_cmu_info disp_cmu_info = {
 	.mux_clks		= disp_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(disp_mux_clks),
 	.div_clks		= disp_div_clks,
@@ -2466,7 +2469,7 @@ static const struct samsung_cmu_info disp_cmu_info __initconst = {
 #define QCH_CON_SYSMMU_DPUD2_QCH_S2						0x3068
 #define QCH_CON_SYSREG_DPU_QCH							0x306c
 
-static const unsigned long dpu_clk_regs[] __initconst = {
+static const unsigned long dpu_clk_regs[] = {
 	PLL_CON0_MUX_CLKCMU_DPU_NOC_USER,
 	PLL_CON1_MUX_CLKCMU_DPU_NOC_USER,
 	DPU_CMU_DPU_CONTROLLER_OPTION,
@@ -2528,19 +2531,19 @@ static const unsigned long dpu_clk_regs[] __initconst = {
 };
 
 /* List of parent clocks for Muxes in CMU_DPU */
-PNAME(mout_dpu_noc_user_p)	= { "oscclk", "dout_cmu_dpu_noc" };
+GS201_PNAME(mout_dpu_noc_user_p)	= { "oscclk", "dout_cmu_dpu_noc" };
 
-static const struct samsung_mux_clock dpu_mux_clks[] __initconst = {
+static const struct samsung_mux_clock dpu_mux_clks[] = {
 	MUX(CLK_MOUT_DPU_NOC_USER, "mout_dpu_noc_user",
 	    mout_dpu_noc_user_p, PLL_CON0_MUX_CLKCMU_DPU_NOC_USER, 4, 1),
 };
 
-static const struct samsung_div_clock dpu_div_clks[] __initconst = {
+static const struct samsung_div_clock dpu_div_clks[] = {
 	DIV(CLK_DOUT_DPU_NOCP, "dout_dpu_nocp", "mout_dpu_noc_user",
 	    CLK_CON_DIV_DIV_CLK_DPU_NOCP, 0, 3),
 };
 
-static const struct samsung_gate_clock dpu_gate_clks[] __initconst = {
+static const struct samsung_gate_clock dpu_gate_clks[] = {
 	GATE(CLK_GOUT_DPU_PCLK, "gout_dpu_dpu_pclk",
 	     "dout_dpu_nocp",
 	     CLK_CON_GAT_CLK_BLK_DPU_UID_DPU_CMU_DPU_IPCLKPORT_PCLK, 21, CLK_IS_CRITICAL, 0),
@@ -2639,7 +2642,7 @@ static const struct samsung_gate_clock dpu_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_DPU_UID_SYSREG_DPU_IPCLKPORT_PCLK, 21, 0, 0),
 };
 
-static const struct samsung_cmu_info dpu_cmu_info __initconst = {
+static const struct samsung_cmu_info dpu_cmu_info = {
 	.mux_clks		= dpu_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(dpu_mux_clks),
 	.div_clks		= dpu_div_clks,
@@ -2766,7 +2769,7 @@ static const struct samsung_cmu_info dpu_cmu_info __initconst = {
 #define QCH_CON_USB31DRD_QCH_SLV_CTRL							0x30a8
 #define QCH_CON_USB31DRD_QCH_SLV_LINK							0x30ac
 
-static const unsigned long hsi0_clk_regs[] __initconst = {
+static const unsigned long hsi0_clk_regs[] = {
 	PLL_LOCKTIME_PLL_USB,
 	PLL_CON0_PLL_USB,
 	PLL_CON1_PLL_USB,
@@ -2876,38 +2879,38 @@ static const unsigned long hsi0_clk_regs[] __initconst = {
 	QCH_CON_USB31DRD_QCH_SLV_LINK,
 };
 
-static const struct samsung_pll_clock hsi0_pll_clks[] __initconst = {
+static const struct samsung_pll_clock hsi0_pll_clks[] = {
 	PLL(pll_0518x, CLK_FOUT_USB_PLL, "fout_usb_pll", "oscclk",
 	    PLL_LOCKTIME_PLL_USB, PLL_CON3_PLL_USB, NULL),
 };
 
-static const struct samsung_fixed_rate_clock hsi0_fixed_clks[] __initconst = {
+static const struct samsung_fixed_rate_clock hsi0_fixed_clks[] = {
 	FRATE(0, "tcxo_hsi1_hsi0", NULL, 0, 26000000),
 	FRATE(0, "usb20phy_phy_clock", NULL, 0, 120000000),
 	FRATE(0, "i_clk_hsi0_alt", NULL, 0, 213000000),
 };
 
 /* List of parent clocks for Muxes in CMU_HSI0 */
-PNAME(mout_pll_usb_p)			= { "oscclk", "fout_usb_pll" };
-PNAME(mout_hsi0_alt_user_p)		= { "oscclk",
+GS201_PNAME(mout_pll_usb_p)			= { "oscclk", "fout_usb_pll" };
+GS201_PNAME(mout_hsi0_alt_user_p)		= { "oscclk",
 					  "gout_hsi0_clk_hsi0_alt" };
-PNAME(mout_hsi0_noc_user_p)		= { "oscclk", "dout_cmu_hsi0_noc" };
-PNAME(mout_hsi0_dpgtc_user_p)		= { "oscclk", "dout_cmu_hsi0_dpgtc" };
-PNAME(mout_hsi0_tcxo_user_p)		= { "oscclk", "tcxo_hsi1_hsi0" };
-PNAME(mout_hsi0_usb20_user_p)		= { "oscclk", "usb20phy_phy_clock" };
-PNAME(mout_hsi0_usb31drd_user_p)	= { "oscclk",
+GS201_PNAME(mout_hsi0_noc_user_p)		= { "oscclk", "dout_cmu_hsi0_noc" };
+GS201_PNAME(mout_hsi0_dpgtc_user_p)		= { "oscclk", "dout_cmu_hsi0_dpgtc" };
+GS201_PNAME(mout_hsi0_tcxo_user_p)		= { "oscclk", "tcxo_hsi1_hsi0" };
+GS201_PNAME(mout_hsi0_usb20_user_p)		= { "oscclk", "usb20phy_phy_clock" };
+GS201_PNAME(mout_hsi0_usb31drd_user_p)	= { "oscclk",
 					  "dout_cmu_hsi0_usb31drd" };
-PNAME(mout_hsi0_usbdpdbg_user_p)	= { "oscclk",
+GS201_PNAME(mout_hsi0_usbdpdbg_user_p)	= { "oscclk",
 					  "dout_cmu_hsi0_usbdpdbg" };
-PNAME(mout_hsi0_noc_p)			= { "mout_hsi0_noc_user",
+GS201_PNAME(mout_hsi0_noc_p)			= { "mout_hsi0_noc_user",
 					  "mout_hsi0_alt_user" };
-PNAME(mout_hsi0_usb20_ref_p)		= { "dout_hsi0_usb",
+GS201_PNAME(mout_hsi0_usb20_ref_p)		= { "dout_hsi0_usb",
 					  "mout_hsi0_tcxo_user" };
-PNAME(mout_hsi0_usb31drd_p)		= { "dout_hsi0_usb",
+GS201_PNAME(mout_hsi0_usb31drd_p)		= { "dout_hsi0_usb",
 					  "mout_hsi0_usb31drd_user",
 					  "dout_hsi0_usb31drd", "oscclk" };
 
-static const struct samsung_mux_clock hsi0_mux_clks[] __initconst = {
+static const struct samsung_mux_clock hsi0_mux_clks[] = {
 	MUX(CLK_MOUT_PLL_USB, "mout_pll_usb", mout_pll_usb_p,
 	    PLL_CON0_PLL_USB, 4, 1),
 	MUX(CLK_MOUT_HSI0_ALT_USER, "mout_hsi0_alt_user",
@@ -2932,7 +2935,7 @@ static const struct samsung_mux_clock hsi0_mux_clks[] __initconst = {
 	    mout_hsi0_usb31drd_p, CLK_CON_MUX_MUX_CLK_HSI0_USB31DRD, 0, 2),
 };
 
-static const struct samsung_div_clock hsi0_div_clks[] __initconst = {
+static const struct samsung_div_clock hsi0_div_clks[] = {
 	DIV(CLK_DOUT_HSI0_NOC_LH, "dout_hsi0_noc_lh",
 	    "mout_hsi0_noc", CLK_CON_DIV_DIV_CLK_HSI0_NOC_LH, 0, 2),
 	DIV(CLK_DOUT_HSI0_USB, "dout_hsi0_usb",
@@ -2941,7 +2944,7 @@ static const struct samsung_div_clock hsi0_div_clks[] __initconst = {
 	    "mout_hsi0_usb20_user", CLK_CON_DIV_DIV_CLK_HSI0_USB31DRD, 0, 3),
 };
 
-static const struct samsung_gate_clock hsi0_gate_clks[] __initconst = {
+static const struct samsung_gate_clock hsi0_gate_clks[] = {
 	GATE(CLK_GOUT_HSI0_HSI0_CMU_HSI0_PCLK, "gout_hsi0_hsi0_cmu_hsi0_pclk",
 	     "mout_hsi0_noc",
 	     CLK_CON_GAT_CLK_BLK_HSI0_UID_HSI0_CMU_HSI0_IPCLKPORT_PCLK, 21, CLK_IS_CRITICAL, 0),
@@ -3085,7 +3088,7 @@ static const struct samsung_gate_clock hsi0_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_HSI0_UID_XIU_P_HSI0_IPCLKPORT_ACLK, 21, CLK_IS_CRITICAL, 0),
 };
 
-static const struct samsung_cmu_info hsi0_cmu_info __initconst = {
+static const struct samsung_cmu_info hsi0_cmu_info = {
 	.pll_clks		= hsi0_pll_clks,
 	.nr_pll_clks		= ARRAY_SIZE(hsi0_pll_clks),
 	.mux_clks		= hsi0_mux_clks,
@@ -3223,7 +3226,7 @@ static const struct samsung_cmu_info hsi0_cmu_info __initconst = {
 #define QCH_CON_UFS_EMBD_QCH								0x30ac
 #define QCH_CON_UFS_EMBD_QCH_FMP							0x30b0
 
-static const unsigned long hsi2_clk_regs[] __initconst = {
+static const unsigned long hsi2_clk_regs[] = {
 	PLL_CON0_MUX_CLKCMU_HSI2_NOC_USER,
 	PLL_CON1_MUX_CLKCMU_HSI2_NOC_USER,
 	PLL_CON0_MUX_CLKCMU_HSI2_MMC_CARD_USER,
@@ -3341,14 +3344,14 @@ static const unsigned long hsi2_clk_regs[] __initconst = {
 };
 
 /* List of parent clocks for Muxes in CMU_HSI2 */
-PNAME(mout_hsi2_noc_user_p)		= { "oscclk", "dout_cmu_hsi2_noc" };
-PNAME(mout_hsi2_mmc_card_user_p)	= { "oscclk",
+GS201_PNAME(mout_hsi2_noc_user_p)		= { "oscclk", "dout_cmu_hsi2_noc" };
+GS201_PNAME(mout_hsi2_mmc_card_user_p)	= { "oscclk",
 					  "dout_cmu_hsi2_mmc_card" };
-PNAME(mout_hsi2_pcie_user_p)		= { "oscclk", "dout_cmu_hsi2_pcie" };
-PNAME(mout_hsi2_ufs_embd_user_p)	= { "oscclk",
+GS201_PNAME(mout_hsi2_pcie_user_p)		= { "oscclk", "dout_cmu_hsi2_pcie" };
+GS201_PNAME(mout_hsi2_ufs_embd_user_p)	= { "oscclk",
 					  "dout_cmu_hsi2_ufs_embd" };
 
-static const struct samsung_mux_clock hsi2_mux_clks[] __initconst = {
+static const struct samsung_mux_clock hsi2_mux_clks[] = {
 	MUX(CLK_MOUT_HSI2_NOC_USER, "mout_hsi2_noc_user",
 	    mout_hsi2_noc_user_p, PLL_CON0_MUX_CLKCMU_HSI2_NOC_USER, 4, 1),
 	MUX(CLK_MOUT_HSI2_MMC_CARD_USER, "mout_hsi2_mmc_card_user",
@@ -3359,14 +3362,14 @@ static const struct samsung_mux_clock hsi2_mux_clks[] __initconst = {
 	    mout_hsi2_ufs_embd_user_p, PLL_CON0_MUX_CLKCMU_HSI2_UFS_EMBD_USER, 4, 1),
 };
 
-static const struct samsung_div_clock hsi2_div_clks[] __initconst = {
+static const struct samsung_div_clock hsi2_div_clks[] = {
 	DIV(CLK_DOUT_HSI2_NOCP, "dout_hsi2_nocp",
 	    "mout_hsi2_noc_user", CLK_CON_DIV_DIV_CLK_HSI2_NOCP, 0, 3),
 	DIV(CLK_DOUT_HSI2_NOC_LH, "dout_hsi2_noc_lh",
 	    "mout_hsi2_noc_user", CLK_CON_DIV_DIV_CLK_HSI2_NOC_LH, 0, 3),
 };
 
-static const struct samsung_gate_clock hsi2_gate_clks[] __initconst = {
+static const struct samsung_gate_clock hsi2_gate_clks[] = {
 	GATE(CLK_GOUT_HSI2_GPIO_HSI2UFS_PCLK, "gout_hsi2_gpio_hsi2ufs_pclk",
 	     "mout_hsi2_noc_user",
 	     CLK_CON_GAT_CLK_BLK_HSI2_UID_GPIO_HSI2UFS_IPCLKPORT_PCLK, 21, 0, 0),
@@ -3558,7 +3561,7 @@ static const struct samsung_gate_clock hsi2_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_HSI2_UID_XIU_P_HSI2_IPCLKPORT_ACLK, 21, CLK_IS_CRITICAL, 0),
 };
 
-static const struct samsung_cmu_info hsi2_cmu_info __initconst = {
+static const struct samsung_cmu_info hsi2_cmu_info = {
 	.mux_clks		= hsi2_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(hsi2_mux_clks),
 	.div_clks		= hsi2_div_clks,
@@ -3707,7 +3710,7 @@ static const struct samsung_cmu_info hsi2_cmu_info __initconst = {
 #define QCH_CON_USI7_USI_QCH								0x308c
 #define QCH_CON_USI8_USI_QCH								0x3090
 
-static const unsigned long peric0_clk_regs[] __initconst = {
+static const unsigned long peric0_clk_regs[] = {
 	PLL_CON0_MUX_CLKCMU_PERIC0_NOC_USER,
 	PLL_CON1_MUX_CLKCMU_PERIC0_NOC_USER,
 	PLL_CON0_MUX_CLKCMU_PERIC0_I3C_USER,
@@ -3840,20 +3843,20 @@ static const unsigned long peric0_clk_regs[] __initconst = {
 };
 
 /* List of parent clocks for Muxes in CMU_PERIC0 */
-PNAME(mout_peric0_noc_user_p)		= { "oscclk", "dout_cmu_peric0_noc" };
-PNAME(mout_peric0_i3c_user_p)		= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi0_uart_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi14_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi1_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi2_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi3_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi4_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi5_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi6_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi7_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
-PNAME(mout_peric0_usi8_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_noc_user_p)		= { "oscclk", "dout_cmu_peric0_noc" };
+GS201_PNAME(mout_peric0_i3c_user_p)		= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi0_uart_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi14_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi1_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi2_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi3_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi4_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi5_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi6_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi7_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
+GS201_PNAME(mout_peric0_usi8_usi_user_p)	= { "oscclk", "dout_cmu_peric0_ip" };
 
-static const struct samsung_mux_clock peric0_mux_clks[] __initconst = {
+static const struct samsung_mux_clock peric0_mux_clks[] = {
 	MUX(CLK_MOUT_PERIC0_NOC_USER, "mout_peric0_noc_user",
 	    mout_peric0_noc_user_p, PLL_CON0_MUX_CLKCMU_PERIC0_NOC_USER, 4, 1),
 	MUX(CLK_MOUT_PERIC0_I3C_USER, "mout_peric0_i3c_user",
@@ -3880,7 +3883,7 @@ static const struct samsung_mux_clock peric0_mux_clks[] __initconst = {
 	    mout_peric0_usi8_usi_user_p, PLL_CON0_MUX_CLKCMU_PERIC0_USI8_USI_USER, 4, 1),
 };
 
-static const struct samsung_div_clock peric0_div_clks[] __initconst = {
+static const struct samsung_div_clock peric0_div_clks[] = {
 	DIV(CLK_DOUT_PERIC0_I3C, "dout_peric0_i3c",
 	    "mout_peric0_i3c_user", CLK_CON_DIV_DIV_CLK_PERIC0_I3C, 0, 4),
 	DIV(CLK_DOUT_PERIC0_NOCP_LH, "dout_peric0_nocp_lh",
@@ -3907,7 +3910,7 @@ static const struct samsung_div_clock peric0_div_clks[] __initconst = {
 	    "mout_peric0_usi8_usi_user", CLK_CON_DIV_DIV_CLK_PERIC0_USI8_USI, 0, 4),
 };
 
-static const struct samsung_gate_clock peric0_gate_clks[] __initconst = {
+static const struct samsung_gate_clock peric0_gate_clks[] = {
 	GATE(CLK_GOUT_PERIC0_I3C1_I_PCLK, "gout_peric0_i3c1_i_pclk",
 	     "mout_peric0_noc_user",
 	     CLK_CON_GAT_CLK_BLK_PERIC0_UID_I3C1_IPCLKPORT_I_PCLK, 21, 0, 0),
@@ -4084,7 +4087,7 @@ static const struct samsung_gate_clock peric0_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_PERIC0_UID_SYSREG_PERIC0_IPCLKPORT_PCLK, 21, 0, 0),
 };
 
-static const struct samsung_cmu_info peric0_cmu_info __initconst = {
+static const struct samsung_cmu_info peric0_cmu_info = {
 	.mux_clks		= peric0_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(peric0_mux_clks),
 	.div_clks		= peric0_div_clks,
@@ -4193,7 +4196,7 @@ static const struct samsung_cmu_info peric0_cmu_info __initconst = {
 #define QCH_CON_USI16_USI_QCH								0x3050
 #define QCH_CON_USI9_USI_QCH								0x3054
 
-static const unsigned long peric1_clk_regs[] __initconst = {
+static const unsigned long peric1_clk_regs[] = {
 	PLL_CON0_MUX_CLKCMU_PERIC1_I3C_USER,
 	PLL_CON1_MUX_CLKCMU_PERIC1_I3C_USER,
 	PLL_CON0_MUX_CLKCMU_PERIC1_NOC_USER,
@@ -4286,18 +4289,18 @@ static const unsigned long peric1_clk_regs[] __initconst = {
 };
 
 /* List of parent clocks for Muxes in CMU_PERIC1 */
-PNAME(mout_peric1_i3c_user_p)		= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_noc_user_p)		= { "oscclk", "dout_cmu_peric1_noc" };
-PNAME(mout_peric1_usi0_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi10_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi11_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi12_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi13_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi15_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi16_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
-PNAME(mout_peric1_usi9_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_i3c_user_p)		= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_noc_user_p)		= { "oscclk", "dout_cmu_peric1_noc" };
+GS201_PNAME(mout_peric1_usi0_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi10_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi11_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi12_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi13_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi15_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi16_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
+GS201_PNAME(mout_peric1_usi9_usi_user_p)	= { "oscclk", "dout_cmu_peric1_ip" };
 
-static const struct samsung_mux_clock peric1_mux_clks[] __initconst = {
+static const struct samsung_mux_clock peric1_mux_clks[] = {
 	MUX(CLK_MOUT_PERIC1_I3C_USER, "mout_peric1_i3c_user",
 	    mout_peric1_i3c_user_p, PLL_CON0_MUX_CLKCMU_PERIC1_I3C_USER, 4, 1),
 	MUX(CLK_MOUT_PERIC1_NOC_USER, "mout_peric1_noc_user",
@@ -4320,7 +4323,7 @@ static const struct samsung_mux_clock peric1_mux_clks[] __initconst = {
 	    mout_peric1_usi9_usi_user_p, PLL_CON0_MUX_CLKCMU_PERIC1_USI9_USI_USER, 4, 1),
 };
 
-static const struct samsung_div_clock peric1_div_clks[] __initconst = {
+static const struct samsung_div_clock peric1_div_clks[] = {
 	DIV(CLK_DOUT_PERIC1_I3C, "dout_peric1_i3c",
 	    "mout_peric1_i3c_user", CLK_CON_DIV_DIV_CLK_PERIC1_I3C, 0, 4),
 	DIV(CLK_DOUT_PERIC1_NOCP_LH, "dout_peric1_nocp_lh",
@@ -4343,7 +4346,7 @@ static const struct samsung_div_clock peric1_div_clks[] __initconst = {
 	    "mout_peric1_usi9_usi_user", CLK_CON_DIV_DIV_CLK_PERIC1_USI9_USI, 0, 4),
 };
 
-static const struct samsung_gate_clock peric1_gate_clks[] __initconst = {
+static const struct samsung_gate_clock peric1_gate_clks[] = {
 	GATE(CLK_GOUT_PERIC1_I3C0_I_PCLK, "gout_peric1_i3c0_i_pclk",
 	     "mout_peric1_noc_user",
 	     CLK_CON_GAT_CLK_BLK_PERIC1_UID_I3C0_IPCLKPORT_I_PCLK, 21, 0, 0),
@@ -4463,7 +4466,7 @@ static const struct samsung_gate_clock peric1_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GOUT_BLK_PERIC1_UID_SYSREG_PERIC1_IPCLKPORT_PCLK, 21, 0, 0),
 };
 
-static const struct samsung_cmu_info peric1_cmu_info __initconst = {
+static const struct samsung_cmu_info peric1_cmu_info = {
 	.mux_clks		= peric1_mux_clks,
 	.nr_mux_clks		= ARRAY_SIZE(peric1_mux_clks),
 	.div_clks		= peric1_div_clks,
@@ -4481,7 +4484,7 @@ static const struct samsung_cmu_info peric1_cmu_info __initconst = {
 
 /* ---- platform_driver ----------------------------------------------------- */
 
-static int __init gs201_cmu_probe(struct platform_device *pdev)
+static int gs201_cmu_probe(struct platform_device *pdev)
 {
 	const struct samsung_cmu_info *info;
 	struct device *dev = &pdev->dev;
@@ -4524,7 +4527,7 @@ static const struct of_device_id gs201_cmu_of_match[] = {
 	},
 };
 
-static struct platform_driver gs201_cmu_driver __refdata = {
+static struct platform_driver gs201_cmu_driver = {
 	.driver	= {
 		.name = "gs201-cmu",
 		.pm = &gs201_cmu_pm_ops,
