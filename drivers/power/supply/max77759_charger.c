@@ -274,6 +274,7 @@ struct max77759_charger {
 	/* What the guard lets the battery take now, for a direct charger */
 	u32 guard_cc_ua;	/* 0: nothing (inhibited, or no guard) */
 	u32 guard_fv_mv;
+	u32 guard_programmed_fv_mv;	/* verified CV including compensation */
 	u32 guard_fv_top_mv;	/* the last tier's, 0: no guard */
 
 	/* Battery droop: the CPUs lose their boost frequencies for a while */
@@ -1498,7 +1499,12 @@ static int wcin_environment(struct max77759_charger *chg, bool charge)
 					chg->wcin_previous_cc = 0;
 			}
 		}
-		if (uv < 3500000 || uv >= 4150000 || ua > max_ua) {
+		/* Preserve the original window for the manual bench trial.
+		 * Automatic EPP follows the verified step-charging voltage.
+		 */
+		if (uv < 3500000 || ua > max_ua ||
+		    (chg->cheetah_profile && READ_ONCE(chg->wcin_auto) ?
+		     uv >= (int)chg->fv_max_mv * 1000 : uv >= 4150000)) {
 			dev_info(chg->dev, "WCIN battery %d uV %d uA, ceiling %d uA\n",
 				 uv, ua, max_ua);
 			return -ERANGE;
@@ -1658,8 +1664,16 @@ static int wcin_charge_step(struct max77759_charger *chg)
 	if (ret)
 		return ret;
 	cv = FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_04_CHG_CV_PRM, cv);
-	if (cv > 20 || 4000 + cv * 10 > READ_ONCE(chg->guard_fv_mv))
+	if (chg->wcin_auto && chg->cheetah_profile) {
+		/* A cached tier alone cannot authorize an arbitrary CV.
+		 * Match exactly what the temperature guard programmed.
+		 */
+		if (!chg->guard_programmed_fv_mv || cv > 50 ||
+		    4000 + cv * 10 != chg->guard_programmed_fv_mv)
+			return -ERANGE;
+	} else if (cv > 20 || 4000 + cv * 10 > READ_ONCE(chg->guard_fv_mv)) {
 		return -ERANGE;
+	}
 
 	if (!chg->wcin_charging) {
 		chg->wcin_cc = WCIN_TRIAL_CC_CODE;
@@ -2529,7 +2543,7 @@ static void guard_work_item(struct work_struct *work)
 {
 	struct max77759_charger *chg =
 		container_of(work, struct max77759_charger, guard_work.work);
-	int decic = 0, uv = 0, ua = 0, band, tier, top;
+	int decic = 0, uv = 0, ua = 0, band, tier, top, ret;
 	unsigned int next_ms = GUARD_PERIOD_MS;
 	bool read_ok, taper = false;
 	u32 fv, cc;
@@ -2623,16 +2637,21 @@ static void guard_work_item(struct work_struct *work)
 	/* The direct charger follows guard_fv_mv: the tier, uncompensated */
 	if (tier == top && band == chg->guard_band)
 		taper = guard_tapering(chg);
-	if (set_float_voltage_limit(chg, fv + guard_comp(chg,
-			band == chg->guard_band && tier == chg->guard_tier,
-			taper, fv, uv, ua, &next_ms))) {
+	fv += guard_comp(chg, band == chg->guard_band && tier == chg->guard_tier,
+			 taper, fv, uv, ua, &next_ms);
+	scoped_guard(mutex, &chg->lock) {
+		ret = set_float_voltage_limit(chg, fv);
+		chg->guard_programmed_fv_mv = ret ? 0 : fv;
+	}
+	if (ret) {
 		WRITE_ONCE(chg->guard_cc_ua, 0);
 		guard_set_limits(chg, chg->cc_max_ua, true);
 		next_ms = GUARD_RETRY_MS;
 		goto out;
 	}
 	guard_set_limits(chg, cc, false);
-	if (cc > chg->cc_max_ua && READ_ONCE(chg->awake))
+	if ((cc > chg->cc_max_ua && READ_ONCE(chg->awake)) ||
+	    READ_ONCE(chg->wcin_charging))
 		next_ms = min(next_ms, 5000U);
 	chg->guard_band = band;
 	chg->guard_tier = tier;
