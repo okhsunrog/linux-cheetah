@@ -255,7 +255,8 @@ struct max77759_charger {
 	unsigned int wcin_previous_cc;
 	unsigned long wcin_settle_until, wcin_resume_after;
 	bool wcin_cooling;
-	bool wcin_derated;
+	unsigned int wcin_droops;
+	unsigned int wcin_lost_steps;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
 	/* Thermal limit, THERM_LEVELS = charging off */
@@ -1133,7 +1134,8 @@ static int wcin_stop(struct max77759_charger *chg)
 			chg->wcin_ilim = 0;
 			chg->wcin_step = 0;
 			chg->wcin_ticks = 0;
-			chg->wcin_derated = false;
+			chg->wcin_droops = 0;
+			chg->wcin_lost_steps = 0;
 			chg->wcin_cc = 0;
 			chg->wcin_previous_cc = 0;
 			chg->wcin_cooling = false;
@@ -1672,12 +1674,16 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 	if (chg->wcin_auto && chg->wcin_selected) {
 		unsigned int ceiling = (min(val.intval, WCIN_EPP_UA) - WCIN_TRIAL_UA) / 93750;
 
-		/* A marginal link stays at the baseline until detach. For
-		 * intermediate thermal votes, require 30 s at a higher
-		 * ceiling before trying the next step.
+		/* Re-qualify after a transient low VOUT. If it recurs, stay
+		 * below the offending load for the rest of this placement.
+		 * Hardware faults and loss of contract still require detach.
 		 */
-		if (!ceiling)
-			chg->wcin_derated = true;
+		if (!ceiling && chg->wcin_step) {
+			if (++chg->wcin_droops > 1)
+				chg->wcin_lost_steps = WCIN_EPP_STEPS - chg->wcin_step + 1;
+			dev_info(chg->dev, "WCIN droop at step %u, next ceiling %u\n",
+				 chg->wcin_step, WCIN_EPP_STEPS - chg->wcin_lost_steps);
+		}
 		if (ceiling < WCIN_EPP_STEPS && ceiling <= chg->wcin_step) {
 			chg->wcin_step = ceiling;
 			chg->wcin_ticks = 0;
@@ -1686,12 +1692,9 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 		}
 		if (chg->wcin_cooling && !time_before(jiffies, chg->wcin_resume_after))
 			chg->wcin_cooling = false;
-		if (chg->wcin_derated) {
-			chg->wcin_ticks = 0;
-			chg->wcin_step = 0;
-		} else if (!chg->wcin_cooling && chg->wcin_charging &&
-			   chg->wcin_step < ceiling &&
-			   ++chg->wcin_ticks >= 5) {
+		ceiling = min(ceiling, WCIN_EPP_STEPS - chg->wcin_lost_steps);
+		if (!chg->wcin_cooling && chg->wcin_charging &&
+		    chg->wcin_step < ceiling && ++chg->wcin_ticks >= 5) {
 			chg->wcin_ticks = 0;
 			chg->wcin_step++;
 		}
