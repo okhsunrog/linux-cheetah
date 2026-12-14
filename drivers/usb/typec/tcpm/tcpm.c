@@ -16,6 +16,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -2319,6 +2320,35 @@ static bool tcpm_can_communicate_sop_prime(struct tcpm_port *port)
 	return false;
 }
 
+/* A dedicated PD 3.x power brick need not advertise Alternate Modes.
+ * On Cheetah an offer above 3 A is a useful reason to query the marker
+ * even in that case. Request VCONN through the normal swap AMS while
+ * discovery can still continue on SOP'. Never listen on behalf of the
+ * cable during the source's initial discovery.
+ */
+static bool tcpm_cheetah_discover_charging_cable(struct tcpm_port *port)
+{
+	unsigned int i;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah") ||
+	    port->negotiated_rev != PD_REV30 || !port->explicit_contract ||
+	    port->pwr_role != TYPEC_SINK || port->data_role != TYPEC_DEVICE ||
+	    port->cable || !port->tcpc->cable_comm_capable ||
+	    !port->tcpc->cable_comm_capable(port->tcpc) ||
+	    PD_IDH_DFP_PTYPE(port->partner_ident.id_header) != IDH_PTYPE_DFP_PB)
+		return false;
+
+	for (i = 0; i < port->nr_source_caps; i++) {
+		u32 pdo = port->source_caps[i];
+
+		if ((pdo_type(pdo) == PDO_TYPE_FIXED && pdo_max_current(pdo) > 3000) ||
+		    (pdo_type(pdo) == PDO_TYPE_APDO && pdo_apdo_type(pdo) == APDO_TYPE_PPS &&
+		     pdo_pps_apdo_max_current(pdo) > 3000))
+			return true;
+	}
+	return false;
+}
+
 static bool tcpm_attempt_vconn_swap_discovery(struct tcpm_port *port)
 {
 	if (!port->tcpc->attempt_vconn_swap_discovery)
@@ -2333,7 +2363,8 @@ static bool tcpm_attempt_vconn_swap_discovery(struct tcpm_port *port)
 	 * partner is also capable of being a USB Host, it could be a device
 	 * that supports Alternate Modes as the DFP.
 	 */
-	if (!supports_modal(port) || supports_host(port))
+	if (supports_host(port) ||
+	    (!supports_modal(port) && !tcpm_cheetah_discover_charging_cable(port)))
 		return false;
 
 	if ((port->negotiated_rev == PD_REV20 && port->data_role == TYPEC_HOST) ||
