@@ -268,7 +268,8 @@ struct max77759_charger {
 	u32 guard_comp_mv;	/* float over the tier's, for the IR drop */
 	int guard_comp_cnt;	/* > 0: readings under; < 0: hold after over */
 	u32 fv_max_mv;		/* limits from the battery description */
-	u32 cc_max_ua;
+	u32 cc_max_ua;	/* board limit without step charging */
+	bool cheetah_profile;
 	u32 design_uah;
 	/* What the guard lets the battery take now, for a direct charger */
 	u32 guard_cc_ua;	/* 0: nothing (inhibited, or no guard) */
@@ -491,6 +492,30 @@ static int set_fast_charge_current_limit(struct max77759_charger *chg,
 				  MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, regval);
 }
 
+/* For profile-controlled charging, check the PMIC rather than trusting
+ * the MFD cache. A failed transfer must not silently retain a higher tier.
+ */
+static int charger_set_checked(struct max77759_charger *chg, u32 reg, u32 mask, u32 val)
+{
+	u32 actual;
+	int ret;
+
+	ret = regmap_update_bits(chg->regmap, reg, mask, val);
+	if (ret || !chg->cheetah_profile)
+		return ret;
+	ret = regmap_read_bypassed(chg->regmap, reg, &actual);
+	if (ret || (actual & mask) == val)
+		return ret;
+
+	ret = regmap_write_bits(chg->regmap, reg, mask, val);
+	if (ret)
+		return ret;
+	ret = regmap_read_bypassed(chg->regmap, reg, &actual);
+	if (ret)
+		return ret;
+	return (actual & mask) == val ? 0 : -EIO;
+}
+
 /* The highest setting at or under cc_ua (the call above rounds up) */
 static int set_fast_charge_current_cap(struct max77759_charger *chg, u32 cc_ua)
 {
@@ -504,8 +529,8 @@ static int set_fast_charge_current_cap(struct max77759_charger *chg, u32 cc_ua)
 	if (ret)
 		return ret;
 
-	return regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_02,
-				  MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, regval);
+	return charger_set_checked(chg, MAX77759_CHGR_REG_CHG_CNFG_02,
+				   MAX77759_CHGR_REG_CHG_CNFG_02_CHGCC, regval);
 }
 
 static int get_float_voltage(struct max77759_charger *chg)
@@ -536,9 +561,8 @@ static int set_float_voltage_limit(struct max77759_charger *chg, u32 fv_mv)
 	if (!found)
 		return -EINVAL;
 
-	return regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_04,
-				  MAX77759_CHGR_REG_CHG_CNFG_04_CHG_CV_PRM,
-				  regval);
+	return charger_set_checked(chg, MAX77759_CHGR_REG_CHG_CNFG_04,
+				   MAX77759_CHGR_REG_CHG_CNFG_04_CHG_CV_PRM, regval);
 }
 
 static int get_input_current_limit(struct max77759_charger *chg)
@@ -1051,11 +1075,25 @@ static void charger_apply_limits(struct max77759_charger *chg)
 				chg->wcin_blocked = true;
 		}
 		return;
+	}
+
+	if (chg->cheetah_profile) {
+		u32 cap = chg->base_cc_ua;
+
+		if (inhibit || chg->otg_stopped || !READ_ONCE(temp_guard))
+			cap = min(cap, chg->cc_max_ua);
+		if (level && level < THERM_LEVELS)
+			cap = min(cap, THERM_MAIN_UA(level));
+		if (set_fast_charge_current_cap(chg, cap)) {
+			dev_err_ratelimited(chg->dev, "cannot apply battery limit %u uA\n", cap);
+			inhibit = true;
+		}
 	} else if (level && level < THERM_LEVELS &&
-	    THERM_MAIN_UA(level) < chg->base_cc_ua)
+		   THERM_MAIN_UA(level) < chg->base_cc_ua) {
 		set_fast_charge_current_cap(chg, THERM_MAIN_UA(level));
-	else
+	} else {
 		set_fast_charge_current_limit(chg, chg->base_cc_ua);
+	}
 
 	if (chg->inhibit == inhibit)
 		return;
@@ -1237,7 +1275,8 @@ static void chgin_otg_stop(struct max77759_charger *chg, const char *why)
 	guard(mutex)(&chg->lock);
 
 	chg->otg_stopped = true;
-	wcin_stop(chg);
+	if (!wcin_stop(chg) && chg->cheetah_profile)
+		charger_apply_limits(chg);
 	if (chg->mode != MAX77759_CHGR_MODE_OTG_BOOST_ON)
 		return;
 
@@ -1644,13 +1683,8 @@ static int wcin_charge_step(struct max77759_charger *chg)
 	    MAX77759_CHGR_MODE_CHG_BUCK_ON)
 		return -EIO;
 
-	/* Verify the old setting first. Never round up a battery ceiling. */
-	/* The board's fixed 0.3 C fallback predates step charging.
-	 * Only automatic EPP with a live profile can exceed that fallback.
-	 */
-	cap = READ_ONCE(chg->guard_cc_ua);
-	if (!chg->wcin_auto)
-		cap = min(cap, chg->base_cc_ua);
+	/* Apply the same live battery ceiling as CHGIN before the EPP cap. */
+	cap = min(READ_ONCE(chg->guard_cc_ua), chg->base_cc_ua);
 	target = WCIN_TRIAL_CC_CODE + chg->wcin_step *
 		 (WCIN_EPP_CC_CODE - WCIN_TRIAL_CC_CODE) / WCIN_EPP_STEPS;
 	if (chg->therm_level || chg->wcin_skin_level)
@@ -2046,6 +2080,11 @@ static int max77759_charger_init(struct max77759_charger *chg)
 		fast_chg_curr = info->constant_charge_current_max_ua;
 		if (info->charge_full_design_uah > 0)
 			chg->design_uah = info->charge_full_design_uah;
+		/* Recognize the original Cheetah DT, including bootloader DTBs.
+		 * Never reinterpret a different battery's explicit maximum.
+		 */
+		chg->cheetah_profile = of_machine_is_compatible("google,gs201-cheetah") &&
+			chg->design_uah == 4926000 && fv == 4450 && fast_chg_curr == 1466730;
 	}
 	chg->fv_max_mv = fv;
 	chg->cc_max_ua = fast_chg_curr;
@@ -2416,8 +2455,8 @@ static void guard_release(struct max77759_charger *chg)
 {
 	chg->guard_comp_mv = 0;
 	chg->guard_comp_cnt = 0;
-	set_float_voltage_limit(chg, chg->fv_max_mv);
 	guard_set_limits(chg, chg->cc_max_ua, false);
+	set_float_voltage_limit(chg, chg->fv_max_mv);
 	chg->guard_active = false;
 	chg->guard_band = -2;
 	WRITE_ONCE(chg->guard_cc_ua, 0);
@@ -2466,6 +2505,17 @@ static void limit_update(struct max77759_charger *chg)
 	dev_info(chg->dev, "charge limit: %s\n",
 		 hold ? "holding at the end threshold" : "charging");
 	power_supply_changed(chg->psy);
+}
+
+/* The Cheetah DT used the lowest 10-46 C tier before the profile
+ * existed. With a valid gauge sample the profile sets the battery limit.
+ * Keep the direct charger's vote independent of the main buck's range.
+ */
+static u32 guard_main_current(struct max77759_charger *chg, u32 profile_ua)
+{
+	u32 ceiling = chg->cheetah_profile ? THERM_MAIN_UA(0) : chg->cc_max_ua;
+
+	return min(profile_ua, ceiling);
 }
 
 static void guard_work_item(struct work_struct *work)
@@ -2553,7 +2603,7 @@ static void guard_work_item(struct work_struct *work)
 	cc = div_u64((u64)chg->design_uah * guard_cc_pct[band][tier], 100);
 	WRITE_ONCE(chg->guard_fv_mv, fv);
 	WRITE_ONCE(chg->guard_cc_ua, cc);
-	cc = min(cc, chg->cc_max_ua);
+	cc = guard_main_current(chg, cc);
 
 	if (band != chg->guard_band || tier != chg->guard_tier)
 		dev_info(chg->dev,
@@ -2566,10 +2616,17 @@ static void guard_work_item(struct work_struct *work)
 	/* The direct charger follows guard_fv_mv: the tier, uncompensated */
 	if (tier == top && band == chg->guard_band)
 		taper = guard_tapering(chg);
-	set_float_voltage_limit(chg, fv + guard_comp(chg,
+	if (set_float_voltage_limit(chg, fv + guard_comp(chg,
 			band == chg->guard_band && tier == chg->guard_tier,
-			taper, fv, uv, ua, &next_ms));
+			taper, fv, uv, ua, &next_ms))) {
+		WRITE_ONCE(chg->guard_cc_ua, 0);
+		guard_set_limits(chg, chg->cc_max_ua, true);
+		next_ms = GUARD_RETRY_MS;
+		goto out;
+	}
 	guard_set_limits(chg, cc, false);
+	if (cc > chg->cc_max_ua && READ_ONCE(chg->awake))
+		next_ms = min(next_ms, 5000U);
 	chg->guard_band = band;
 	chg->guard_tier = tier;
 out:
