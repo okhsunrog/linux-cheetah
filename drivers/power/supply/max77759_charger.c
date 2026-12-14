@@ -160,6 +160,7 @@ static const u8 guard_cc_pct[GUARD_NBANDS][GUARD_NTIERS] = {
 #define FOREACH_IRQ(S)			\
 	S(AICL),			\
 	S(CHGIN),			\
+	S(WCIN),			\
 	S(CHG),				\
 	S(INLIM),			\
 	S(SYS_UVLO1),			\
@@ -236,6 +237,13 @@ struct max77759_charger {
 	bool wcin_selected;
 	bool wcin_charging;
 	unsigned int saved_wcin_ilim;
+	struct delayed_work wcin_work;
+	struct wakeup_source *wcin_ws;
+	bool wcin_auto;
+	bool wcin_blocked;
+	bool wcin_irq_wake;
+	unsigned int wcin_samples;
+	unsigned int wcin_absent;
 	u32 base_cc_ua;	/* this charger's current before the thermal limit */
 
 	/* Thermal limit, THERM_LEVELS = charging off */
@@ -1207,6 +1215,11 @@ static irqreturn_t irq_handler(int irq, void *data)
 
 	if (irq == chg->irqs[CHGIN])
 		charger_update_awake(chg);
+	if ((irq == chg->irqs[WCIN] || irq == chg->irqs[CHGIN]) &&
+	    READ_ONCE(chg->wcin_auto)) {
+		__pm_wakeup_event(chg->wcin_ws, 5000);
+		mod_delayed_work(system_freezable_wq, &chg->wcin_work, 0);
+	}
 	power_supply_changed(chg->psy);
 
 	return IRQ_HANDLED;
@@ -1322,11 +1335,10 @@ static DEVICE_ATTR_WO(droop_test);
 static int guard_read(int *decic, int *uv, int *ua);
 
 /* An independent temperature check on every sample, including before enable. */
-static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
+static int wcin_environment(struct max77759_charger *chg, bool charge, bool starting)
 {
 	struct thermal_zone_device *zone;
 	union power_supply_propval val;
-	struct power_supply *rx;
 	int ret, coil, batt, uv, ua;
 
 	zone = thermal_zone_get_zone_by_name("qi-thermal");
@@ -1340,6 +1352,8 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 		return ret;
 	if (coil < 5000 || coil >= 42000 || batt < 100 || batt >= 400)
 		return -ERANGE;
+	if (starting && coil >= 40000)
+		return -EAGAIN;
 	if (charge) {
 		struct power_supply *battery;
 
@@ -1356,6 +1370,18 @@ static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
 			return -EBUSY;
 	}
 
+	return 0;
+}
+
+static int wcin_load_allowed(struct max77759_charger *chg, bool charge)
+{
+	union power_supply_propval val;
+	struct power_supply *rx;
+	int ret;
+
+	ret = wcin_environment(chg, charge, false);
+	if (ret)
+		return ret;
 	rx = power_supply_get_by_name("p9412-wireless");
 	if (!rx)
 		return -ENODEV;
@@ -1494,7 +1520,7 @@ static ssize_t wcin_test_store(struct device *dev, struct device_attribute *attr
 	if (!charge && !sysfs_streq(buf, "1"))
 		return -EINVAL;
 	scoped_guard(mutex, &chg->lock) {
-		if (chg->wcin_busy || chg->wcin_selected)
+		if (chg->wcin_busy || chg->wcin_selected || chg->wcin_auto)
 			return -EBUSY;
 		chg->wcin_busy = true;
 	}
@@ -1532,9 +1558,253 @@ static ssize_t wcin_test_store(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_WO(wcin_test);
 
+/*
+ * WCIN is a separate input, not a TCPM source. Never keep a receiver
+ * reference across work items. A station can vanish between any two reads.
+ */
+static int wcin_prepare_rx(void)
+{
+	union power_supply_propval request = { .intval = 1 };
+	struct power_supply *rx;
+	int ret;
+
+	rx = power_supply_get_by_name("p9412-wireless");
+	if (!rx)
+		return -ENODEV;
+	ret = power_supply_set_property(rx, POWER_SUPPLY_PROP_ONLINE, &request);
+	power_supply_put(rx);
+	return ret;
+}
+
+static bool wcin_rx_absent(void)
+{
+	union power_supply_propval val;
+	struct power_supply *rx;
+	int ret;
+
+	rx = power_supply_get_by_name("p9412-wireless");
+	if (!rx)
+		return false;
+	ret = power_supply_get_property(rx, POWER_SUPPLY_PROP_PRESENT, &val);
+	power_supply_put(rx);
+	return !ret && !val.intval;
+}
+
+static void wcin_work_item(struct work_struct *work)
+{
+	struct max77759_charger *chg = container_of(work, struct max77759_charger,
+						    wcin_work.work);
+	unsigned int delay = 2000;
+	bool selected, blocked, notify = false, fault = false;
+	int ret;
+
+	scoped_guard(mutex, &chg->lock) {
+		if (!chg->wcin_auto || chg->otg_stopped)
+			return;
+		selected = chg->wcin_selected;
+		blocked = chg->wcin_blocked;
+		ret = wcin_check_input(chg, selected);
+	}
+
+	if (blocked) {
+		/* Do not acknowledge another fault or cycle the load on a
+		 * stationary pad. Require both the PMIC and receiver to detach.
+		 */
+		bool absent = ret == -ENOLINK && wcin_rx_absent();
+
+		guard(mutex)(&chg->lock);
+		if (chg->wcin_selected) {
+			wcin_stop(chg);
+			delay = 200;
+		} else if (!absent) {
+			chg->wcin_absent = 0;
+		} else if (++chg->wcin_absent >= 2) {
+			chg->wcin_blocked = false;
+			chg->wcin_absent = 0;
+			notify = true;
+		} else {
+			delay = 300;
+		}
+		goto out;
+	}
+
+	if (ret) {
+		if (selected)
+			goto stop;
+		scoped_guard(mutex, &chg->lock)
+			chg->wcin_samples = 0;
+		goto out;
+	}
+
+	__pm_wakeup_event(chg->wcin_ws, 5000);
+	delay = 200;
+	if (!selected) {
+		/* Let VOUT settle before the one-shot calibration. */
+		scoped_guard(mutex, &chg->lock) {
+			if (chg->inhibit || !READ_ONCE(chg->guard_cc_ua)) {
+				delay = 2000;
+				goto out;
+			}
+			if (++chg->wcin_samples < 6)
+				goto out;
+		}
+		ret = wcin_environment(chg, true, true);
+		if (ret) {
+			delay = 2000;
+			goto out;
+		}
+		ret = wcin_prepare_rx();
+		if (ret == -EAGAIN || ret == -ENODEV) {
+			/* Negotiation incomplete or driver not yet available. */
+			delay = 1000;
+			goto out;
+		}
+		if (ret) {
+			fault = true;
+			goto stop;
+		}
+	}
+
+	ret = wcin_load_allowed(chg, true);
+	if (ret)
+		goto stop;
+
+	scoped_guard(mutex, &chg->lock) {
+		/* Recheck after the unlocked receiver / gauge transactions.
+		 * TCPM, the guard or an explicit disable may have won the race.
+		 */
+		if (!chg->wcin_auto || chg->otg_stopped)
+			return;
+		if (chg->wcin_selected != selected) {
+			chg->wcin_samples = 0;
+			goto out;
+		}
+		if (chg->inhibit) {
+			ret = -EBUSY;
+		} else if (!selected) {
+			ret = wcin_start(chg);
+			notify = !ret;
+		} else {
+			ret = wcin_check_input(chg, true);
+			if (!ret) {
+				notify = !chg->wcin_charging;
+				ret = wcin_charge_step(chg);
+			}
+		}
+	}
+	if (!ret)
+		goto out;
+
+stop:
+	scoped_guard(mutex, &chg->lock) {
+		if (!chg->wcin_auto)
+			return;
+		chg->wcin_samples = 0;
+		chg->wcin_absent = 0;
+		/* USB priority and a policy hold are reversible without moving
+		 * the phone. Electrical faults require a fresh placement.
+		 */
+		chg->wcin_blocked = fault || ret != -EBUSY;
+		if (wcin_stop(chg))
+			chg->wcin_blocked = true;
+		dev_info(chg->dev, "WCIN stopped: %d, blocked=%d\n", ret, chg->wcin_blocked);
+	}
+	delay = 300;
+	notify = true;
+out:
+	if (notify) {
+		power_supply_changed(chg->psy);
+		sysfs_notify(&chg->dev->kobj, NULL, "wcin_state");
+	}
+	if (READ_ONCE(chg->wcin_auto))
+		queue_delayed_work(system_freezable_wq, &chg->wcin_work,
+				   msecs_to_jiffies(delay));
+}
+
+static ssize_t wcin_state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+
+	guard(mutex)(&chg->lock);
+	return sysfs_emit(buf, "%s\n", chg->wcin_blocked ? "blocked" :
+			  chg->wcin_charging ? "charging" :
+			  chg->wcin_selected ? "buck" :
+			  chg->wcin_auto ? "waiting" : "off");
+}
+static DEVICE_ATTR_RO(wcin_state);
+
+static ssize_t wcin_auto_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(chg->wcin_auto));
+}
+
+static ssize_t wcin_auto_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct max77759_charger *chg = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	if (!of_machine_is_compatible("google,gs201-cheetah"))
+		return -ENODEV;
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&chg->lock);
+	if (chg->wcin_busy || chg->otg_stopped)
+		return -EBUSY;
+	if (enable && !chg->wcin_irq_wake) {
+		ret = enable_irq_wake(chg->irqs[WCIN]);
+		if (!ret)
+			chg->wcin_irq_wake = true;
+		else
+			dev_warn(dev, "WCIN cannot wake the system: %d\n", ret);
+	}
+	chg->wcin_samples = 0;
+	if (!enable) {
+		ret = wcin_stop(chg);
+		if (ret) {
+			chg->wcin_blocked = true;
+			return ret;
+		}
+		WRITE_ONCE(chg->wcin_auto, false);
+		if (chg->wcin_irq_wake && !disable_irq_wake(chg->irqs[WCIN]))
+			chg->wcin_irq_wake = false;
+	} else {
+		WRITE_ONCE(chg->wcin_auto, true);
+		mod_delayed_work(system_freezable_wq, &chg->wcin_work, 0);
+	}
+	return count;
+}
+static DEVICE_ATTR_RW(wcin_auto);
+
+static void wcin_cleanup(void *data)
+{
+	struct max77759_charger *chg = data;
+
+	WRITE_ONCE(chg->wcin_auto, false);
+	cancel_delayed_work_sync(&chg->wcin_work);
+	scoped_guard(mutex, &chg->lock)
+		wcin_stop(chg);
+	wakeup_source_unregister(chg->wcin_ws);
+}
+
+static void wcin_wake_release(void *data)
+{
+	struct max77759_charger *chg = data;
+
+	if (chg->wcin_irq_wake)
+		disable_irq_wake(chg->irqs[WCIN]);
+}
+
 static struct attribute *max77759_charger_attrs[] = {
 	&dev_attr_droop_test.attr,
 	&dev_attr_wcin_test.attr,
+	&dev_attr_wcin_state.attr,
+	&dev_attr_wcin_auto.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(max77759_charger);
@@ -2264,10 +2534,20 @@ static int max77759_charger_probe(struct platform_device *pdev)
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
+	INIT_DELAYED_WORK(&chg->wcin_work, wcin_work_item);
+	chg->wcin_ws = wakeup_source_register(dev, "max77759-wcin");
+	if (!chg->wcin_ws)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, wcin_cleanup, chg);
+	if (ret)
+		return ret;
 	ret = max77759_init_irqhandler(chg);
 	if (ret)
 		return ret;
 	/* Plugging in wakes the system (if the interrupt parent can) */
+	ret = devm_add_action_or_reset(dev, wcin_wake_release, chg);
+	if (ret)
+		return ret;
 	ret = enable_irq_wake(chg->irqs[CHGIN]);
 	if (ret) {
 		dev_info(dev, "CHGIN cannot wake the system: %d\n", ret);
@@ -2341,6 +2621,8 @@ static int max77759_charger_resume(struct device *dev)
 
 	/* Re-evaluate the gauge after the bus is back, even after a short sleep. */
 	mod_delayed_work(system_freezable_wq, &chg->guard_work, 0);
+	if (READ_ONCE(chg->wcin_auto))
+		mod_delayed_work(system_freezable_wq, &chg->wcin_work, 0);
 	return 0;
 }
 
