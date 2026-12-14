@@ -1761,9 +1761,9 @@ static DEVICE_ATTR_WO(wcin_test);
  * WCIN is a separate input, not a TCPM source. Never keep a receiver
  * reference across work items. A station can vanish between any two reads.
  */
-static int wcin_prepare_rx(void)
+static int wcin_request_rx(bool enable)
 {
-	union power_supply_propval request = { .intval = 1 };
+	union power_supply_propval request = { .intval = enable };
 	struct power_supply *rx;
 	int ret;
 
@@ -1794,7 +1794,7 @@ static void wcin_work_item(struct work_struct *work)
 	struct max77759_charger *chg = container_of(work, struct max77759_charger,
 						    wcin_work.work);
 	unsigned int delay = 2000;
-	bool selected, blocked, notify = false, fault = false;
+	bool selected, blocked, notify = false, fault = false, check_ept = false;
 	int ret;
 
 	scoped_guard(mutex, &chg->lock) {
@@ -1852,7 +1852,7 @@ static void wcin_work_item(struct work_struct *work)
 			delay = 2000;
 			goto out;
 		}
-		ret = wcin_prepare_rx();
+		ret = wcin_request_rx(true);
 		if (ret == -EAGAIN || ret == -ENODEV) {
 			/* Negotiation incomplete or driver not yet available. */
 			delay = 1000;
@@ -1906,8 +1906,11 @@ stop:
 		chg->wcin_blocked = fault || ret != -EBUSY;
 		if (wcin_stop(chg))
 			chg->wcin_blocked = true;
+		check_ept = chg->wcin_blocked && !chg->wcin_selected && ret != -ENOLINK;
 		dev_info(chg->dev, "WCIN stopped: %d, blocked=%d\n", ret, chg->wcin_blocked);
 	}
+	if (check_ept)
+		wcin_request_rx(false);
 	delay = 300;
 	notify = true;
 out:
