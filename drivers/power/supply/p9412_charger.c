@@ -547,6 +547,43 @@ static const struct power_supply_desc p9412_desc = {
 };
 
 
+static ssize_t vrect_mv_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	u8 raw[2];
+	int ret = p9412_read(to_i2c_client(dev), P9412_VRECT, raw, sizeof(raw));
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", get_unaligned_le16(raw));
+}
+static DEVICE_ATTR_RO(vrect_mv);
+
+static ssize_t negotiated_mw_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	u8 mode, power, end_mode;
+	int ret;
+
+	ret = p9412_read(client, P9412_MODE, &mode, 1);
+	if (ret || mode != P9412_MODE_EPP)
+		return ret ?: -ENODATA;
+	ret = p9412_read(client, P9412_EPP_NEG_POWER, &power, 1);
+	if (ret)
+		return ret;
+	ret = p9412_read(client, P9412_MODE, &end_mode, 1);
+	if (ret || mode != end_mode)
+		return ret ?: -EAGAIN;
+	return sysfs_emit(buf, "%u\n", power * 500);
+}
+static DEVICE_ATTR_RO(negotiated_mw);
+
+static struct attribute *p9412_readings_attrs[] = {
+	&dev_attr_vrect_mv.attr,
+	&dev_attr_negotiated_mw.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(p9412_readings);
+
 static void p9412_remove_debugfs(void *data)
 {
 	debugfs_remove(data);
@@ -728,6 +765,7 @@ static struct i2c_driver p9412_driver = {
 	.driver = {
 		.name = "p9412",
 		.of_match_table = p9412_of_match,
+		.dev_groups = p9412_readings_groups,
 	},
 	.probe = p9412_probe,
 	.remove = p9412_remove,
