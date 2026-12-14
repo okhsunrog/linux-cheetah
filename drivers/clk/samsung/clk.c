@@ -75,7 +75,7 @@ struct samsung_clk_reg_dump *samsung_clk_alloc_reg_dump(
  *
  * Return: Allocated and initialized clock provider object.
  */
-struct samsung_clk_provider * __init samsung_clk_init(struct device *dev,
+struct samsung_clk_provider *samsung_clk_init(struct device *dev,
 			void __iomem *base, unsigned long nr_clks)
 {
 	struct samsung_clk_provider *ctx;
@@ -96,7 +96,7 @@ struct samsung_clk_provider * __init samsung_clk_init(struct device *dev,
 	return ctx;
 }
 
-void __init samsung_clk_of_add_provider(struct device_node *np,
+void samsung_clk_of_add_provider(struct device_node *np,
 				struct samsung_clk_provider *ctx)
 {
 	if (np) {
@@ -145,7 +145,7 @@ void __init samsung_clk_register_alias(struct samsung_clk_provider *ctx,
 }
 
 /* register a list of fixed clocks */
-void __init samsung_clk_register_fixed_rate(struct samsung_clk_provider *ctx,
+void samsung_clk_register_fixed_rate(struct samsung_clk_provider *ctx,
 		const struct samsung_fixed_rate_clock *list,
 		unsigned int nr_clk)
 {
@@ -166,7 +166,7 @@ void __init samsung_clk_register_fixed_rate(struct samsung_clk_provider *ctx,
 }
 
 /* register a list of fixed factor clocks */
-void __init samsung_clk_register_fixed_factor(struct samsung_clk_provider *ctx,
+void samsung_clk_register_fixed_factor(struct samsung_clk_provider *ctx,
 		const struct samsung_fixed_factor_clock *list, unsigned int nr_clk)
 {
 	struct clk_hw *clk_hw;
@@ -186,7 +186,7 @@ void __init samsung_clk_register_fixed_factor(struct samsung_clk_provider *ctx,
 }
 
 /* register a list of mux clocks */
-void __init samsung_clk_register_mux(struct samsung_clk_provider *ctx,
+void samsung_clk_register_mux(struct samsung_clk_provider *ctx,
 				const struct samsung_mux_clock *list,
 				unsigned int nr_clk)
 {
@@ -209,7 +209,7 @@ void __init samsung_clk_register_mux(struct samsung_clk_provider *ctx,
 }
 
 /* register a list of div clocks */
-void __init samsung_clk_register_div(struct samsung_clk_provider *ctx,
+void samsung_clk_register_div(struct samsung_clk_provider *ctx,
 				const struct samsung_div_clock *list,
 				unsigned int nr_clk)
 {
@@ -376,7 +376,7 @@ static const struct clk_ops samsung_clk_ro_gate_ops = {
 	.is_enabled = samsung_clk_ro_gate_is_enabled,
 };
 
-static void __init samsung_clk_register_ro_gate(struct samsung_clk_provider *ctx,
+static void samsung_clk_register_ro_gate(struct samsung_clk_provider *ctx,
 						const struct samsung_gate_clock *list,
 						unsigned int nr_clk)
 {
@@ -421,7 +421,7 @@ static void __init samsung_clk_register_ro_gate(struct samsung_clk_provider *ctx
 }
 
 /* register a list of gate clocks */
-void __init samsung_clk_register_gate(struct samsung_clk_provider *ctx,
+void samsung_clk_register_gate(struct samsung_clk_provider *ctx,
 				const struct samsung_gate_clock *list,
 				unsigned int nr_clk)
 {
@@ -542,7 +542,7 @@ void samsung_clk_extended_sleep_init(void __iomem *reg_base,
  * @cmu: CMU object with clocks to register
  * @np:  CMU device tree node
  */
-void __init samsung_cmu_register_clocks(struct samsung_clk_provider *ctx,
+void samsung_cmu_register_clocks(struct samsung_clk_provider *ctx,
 					const struct samsung_cmu_info *cmu,
 					struct device_node *np)
 {
@@ -618,7 +618,7 @@ void samsung_en_dyn_root_clk_gating(struct device_node *np,
  * Common function which registers plls, muxes, dividers and gates
  * for each CMU. It also add CMU register list to register cache.
  */
-struct samsung_clk_provider * __init samsung_cmu_register_one(
+struct samsung_clk_provider *samsung_cmu_register_one(
 			struct device_node *np,
 			const struct samsung_cmu_info *cmu)
 {
