@@ -197,8 +197,11 @@ static int p9412_check_epp(struct i2c_client *client, bool preparing, int *limit
 	 * is telemetry. Hardware OVT above and the skin and battery
 	 * controllers in the charger own thermal protection.
 	 */
-	if (limit_ua)
+	if (limit_ua) {
+		if (mv < 9600)
+			dev_info_ratelimited(&client->dev, "EPP droop: %u mV %u mA\n", mv, ma);
 		*limit_ua = mv < 9600 ? 250000 : 1000000;
+	}
 	return 0;
 }
 
