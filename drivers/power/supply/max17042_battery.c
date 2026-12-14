@@ -369,7 +369,9 @@ static int max17042_get_property(struct power_supply *psy,
 		if (ret < 0)
 			return ret;
 
-		val->intval = data;
+		/* M5 counts in hundredths of an equivalent full cycle. */
+		val->intval = chip->chip_type == MAXIM_DEVICE_TYPE_MAX77759 ?
+			DIV_ROUND_CLOSEST(data, 100U) : data;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		ret = regmap_read(map, MAX17042_MinMaxVolt, &data);
