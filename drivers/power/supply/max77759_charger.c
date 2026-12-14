@@ -617,7 +617,7 @@ static int set_input_current_limit(struct max77759_charger *chg, int ilim_ua)
  */
 static int max77759_input_sample(struct max77759_charger *chg, struct regmap *fg)
 {
-	unsigned int mode, route, ok, scale, raw, sum = 0;
+	unsigned int mode, route, ok, details, scale, raw, sum = 0;
 	int ret, i;
 
 	guard(mutex)(&chg->lock);
@@ -635,11 +635,15 @@ static int max77759_input_sample(struct max77759_charger *chg, struct regmap *fg
 	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_INT_OK, &ok);
 	if (ret)
 		return ret;
+	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_DETAILS_02, &details);
+	if (ret)
+		return ret;
 	if (route == MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL &&
-	    (ok & MAX77759_CHGR_REG_CHG_INT_CHGIN))
+	    (ok & MAX77759_CHGR_REG_CHG_INT_CHGIN) &&
+	    (details & MAX77759_CHGR_REG_CHG_DETAILS_02_CHGIN_STS))
 		scale = 125;
 	else if (route == MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL &&
-		 (ok & MAX77759_CHGR_REG_CHG_INT_WCIN))
+		 (ok & MAX77759_CHGR_REG_CHG_INT_WCIN) && (details & BIT(4)))
 		scale = 156;
 	else
 		return -ENODATA;
