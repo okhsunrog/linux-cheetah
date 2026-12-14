@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_qos.h>
+#include <linux/power/max17042_battery.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
@@ -598,9 +599,79 @@ static int set_input_current_limit(struct max77759_charger *chg, int ilim_ua)
 
 	linear_range_get_selector_within(chgin_ilim_ranges, ilim_ua, &regval);
 
+	/* Pantah explicitly disables automatic IBUS selection when TCPM
+	 * supplies the input limit. Preserve other boards' reset policy.
+	 */
+	if (chg->cheetah_profile)
+		return charger_set_checked(chg, MAX77759_CHGR_REG_CHG_CNFG_09,
+					   GENMASK(7, 0), BIT(7) | regval);
 	return regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_09,
 				  MAX77759_CHGR_REG_CHG_CNFG_09_CHGIN_ILIM,
 				  regval);
+}
+
+/* Google reads the MAX77759 M5 IIn ADC four times and uses a different
+ * scale for each input. Neither the cell current nor TCPM's contract is
+ * an input measurement. Never report the buck's ADC as PCA9468 current.
+ */
+static int max77759_input_sample(struct max77759_charger *chg, struct regmap *fg)
+{
+	unsigned int mode, route, ok, scale, raw, sum = 0;
+	int ret, i;
+
+	guard(mutex)(&chg->lock);
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_00, &mode);
+	if (ret)
+		return ret;
+	if (FIELD_GET(MAX77759_CHGR_REG_CHG_CNFG_00_MODE, mode) !=
+	    MAX77759_CHGR_MODE_CHG_BUCK_ON || chg->bypass)
+		return -ENODATA;
+	ret = regmap_read_bypassed(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_12, &route);
+	if (ret)
+		return ret;
+	route &= MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL |
+		 MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL;
+	ret = regmap_read(chg->regmap, MAX77759_CHGR_REG_CHG_INT_OK, &ok);
+	if (ret)
+		return ret;
+	if (route == MAX77759_CHGR_REG_CHG_CNFG_12_CHGINSEL &&
+	    (ok & MAX77759_CHGR_REG_CHG_INT_CHGIN))
+		scale = 125;
+	else if (route == MAX77759_CHGR_REG_CHG_CNFG_12_WCINSEL &&
+		 (ok & MAX77759_CHGR_REG_CHG_INT_WCIN))
+		scale = 156;
+	else
+		return -ENODATA;
+
+	for (i = 0; i < 4; i++) {
+		ret = regmap_read(fg, MAX77759_IIn, &raw);
+		if (ret)
+			return ret;
+		sum += raw;
+	}
+	return (sum / 4) * scale;
+}
+
+static int max77759_input_current(struct max77759_charger *chg)
+{
+	struct power_supply *gauge;
+	struct device *dev;
+	struct regmap *fg;
+	int ret = -ENODATA;
+
+	gauge = power_supply_get_by_name(guard_psy);
+	if (!gauge)
+		return -ENODATA;
+	dev = gauge->dev.parent;
+	if (dev && of_device_is_compatible(dev->of_node, "maxim,max77759-fg") &&
+	    device_trylock(dev)) {
+		fg = dev_get_regmap(dev, NULL);
+		if (fg)
+			ret = max77759_input_sample(chg, fg);
+		device_unlock(dev);
+	}
+	power_supply_put(gauge);
+	return ret;
 }
 
 static const enum power_supply_property max77759_charger_props[] = {
@@ -612,6 +683,7 @@ static const enum power_supply_property max77759_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
@@ -663,6 +735,9 @@ static int max77759_charger_get_property(struct power_supply *psy,
 		 */
 		ret = READ_ONCE(chg->guard_fv_top_mv);
 		ret = ret ? ret * 1000 : get_float_voltage(chg);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		ret = max77759_input_current(chg);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = get_input_current_limit(chg);
