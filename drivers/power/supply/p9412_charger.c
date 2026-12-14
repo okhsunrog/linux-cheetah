@@ -6,6 +6,8 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -103,6 +105,7 @@ DEFINE_SHOW_ATTRIBUTE(p9412_snapshot);
 #define P9412_RX_FAULTS		GENMASK(4, 2) /* OVV, OVC, OVT */
 #define P9412_STARTUP_OVC	1
 #define P9412_OVC		BIT(3)
+#define P9412_INT_ENABLE	0x38
 #define P9412_INT_CLEAR		0x3a
 #define P9412_CMD		0x4e
 #define P9412_CLEAR_IRQ		BIT(5)
@@ -299,9 +302,107 @@ static int p9412_end_fault(struct i2c_client *client)
 	return 0;
 }
 
+struct p9412_events {
+	struct i2c_client *client;
+	struct power_supply *psy;
+	int irq;
+	bool armed;
+	bool failed;
+};
+
+/* Leave faults latched for the selector. A failed transfer or a stuck
+ * level must not spin the IRQ thread or hide an unavailable receiver.
+ */
+static irqreturn_t p9412_irq_thread(int irq, void *data)
+{
+	struct p9412_events *events = data;
+	struct i2c_client *client = events->client;
+	const u8 ack[] = { 0, P9412_CMD, P9412_CLEAR_IRQ, 0 };
+	u8 mask[] = { 0, P9412_INT_CLEAR, 0, 0 };
+	u8 state[4];
+	unsigned int pending;
+	int ret;
+
+	scoped_guard(mutex, &p9412_cmd_lock) {
+		ret = p9412_read(client, P9412_STATUS, state, sizeof(state));
+		if (!ret) {
+			pending = get_unaligned_le16(state + 2);
+			if (!pending || ((pending | get_unaligned_le16(state)) & P9412_RX_FAULTS))
+				ret = -EIO;
+			else
+				put_unaligned_le16(pending, mask + 2);
+		}
+		if (!ret)
+			ret = p9412_command_idle(client);
+		if (!ret && i2c_master_send(client, mask, sizeof(mask)) != sizeof(mask))
+			ret = -EIO;
+		if (!ret)
+			ret = p9412_command_idle(client);
+		if (!ret && i2c_master_send(client, ack, sizeof(ack)) != sizeof(ack))
+			ret = -EIO;
+		if (!ret) {
+			usleep_range(5000, 6000);
+			return IRQ_HANDLED;
+		}
+
+		disable_irq_nosync(irq);
+		events->armed = false;
+		WRITE_ONCE(events->failed, true);
+	}
+	power_supply_changed(events->psy);
+	return IRQ_HANDLED;
+}
+
+/* The firmware DT on early Cheetah ports has the bank but no receiver.
+ * The legacy client is instantiated by userspace on USI15.
+ */
+static int p9412_irq_number(struct i2c_client *client)
+{
+	struct of_phandle_args spec = {
+		.args_count = 2,
+		.args = { 5, IRQ_TYPE_LEVEL_LOW },
+	};
+	u32 base;
+	int irq;
+
+	if (client->irq || client->dev.of_node)
+		return client->irq;
+	if (!of_machine_is_compatible("google,gs201-cheetah") ||
+	    client->addr != 0x3c || !client->adapter->dev.of_node ||
+	    of_property_read_u32(client->adapter->dev.of_node, "reg", &base) ||
+	    base != 0x10da0000)
+		return 0;
+	spec.np = of_find_node_by_name(NULL, "gpa9-gpio-bank");
+	if (!spec.np)
+		return 0;
+	irq = irq_create_of_mapping(&spec);
+	of_node_put(spec.np);
+	return irq;
+}
+
+/* Preserve other enabled events. The receiver resets on field loss. */
+static int p9412_enable_faults(struct i2c_client *client)
+{
+	u8 msg[] = { 0, P9412_INT_ENABLE, 0, 0 };
+	int ret;
+
+	ret = p9412_read(client, P9412_INT_ENABLE, msg + 2, 2);
+	if (ret || (msg[2] & P9412_RX_FAULTS) == P9412_RX_FAULTS)
+		return ret;
+	msg[2] |= P9412_RX_FAULTS;
+	ret = i2c_master_send(client, msg, sizeof(msg));
+	if (ret != sizeof(msg))
+		return ret < 0 ? ret : -EIO;
+	ret = p9412_read(client, P9412_INT_ENABLE, msg + 2, 2);
+	if (ret)
+		return ret;
+	return (msg[2] & P9412_RX_FAULTS) == P9412_RX_FAULTS ? 0 : -EIO;
+}
+
 /* Only a pre-load request can change the calibration. */
 static int p9412_prepare_epp(struct i2c_client *client)
 {
+	struct p9412_events *events = i2c_get_clientdata(client);
 	u8 msg[2 + sizeof(cheetah_fod_epp)];
 	int ret;
 
@@ -322,7 +423,16 @@ static int p9412_prepare_epp(struct i2c_client *client)
 	}
 	if (ret)
 		return ret;
-	return p9412_check_epp(client, false, NULL);
+	ret = p9412_enable_faults(client);
+	if (ret)
+		return ret;
+	ret = p9412_check_epp(client, false, NULL);
+	if (!ret && events->irq > 0 && !events->armed) {
+		WRITE_ONCE(events->failed, false);
+		events->armed = true;
+		enable_irq(events->irq);
+	}
+	return ret;
 }
 
 static ssize_t prepare_epp_store(struct device *dev, struct device_attribute *attr,
@@ -358,6 +468,7 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 			      union power_supply_propval *val)
 {
 	struct i2c_client *client = power_supply_get_drvdata(psy);
+	struct p9412_events *events = i2c_get_clientdata(client);
 	u8 data[2];
 	int ret;
 
@@ -385,6 +496,10 @@ static int p9412_get_property(struct power_supply *psy, enum power_supply_proper
 		return -EINVAL;
 	}
 
+	if (READ_ONCE(events->failed)) {
+		val->intval = 0;
+		return 0;
+	}
 	ret = p9412_check_epp(client, false, &val->intval);
 	if (!ret) {
 		ret = p9412_verify_fod(client);
@@ -428,6 +543,7 @@ static int p9412_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct power_supply_config cfg = { .drv_data = client };
+	struct p9412_events *events;
 	struct power_supply *psy;
 	int ret;
 	struct dentry *file;
@@ -435,6 +551,12 @@ static int p9412_probe(struct i2c_client *client)
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EOPNOTSUPP;
+
+	events = devm_kzalloc(dev, sizeof(*events), GFP_KERNEL);
+	if (!events)
+		return -ENOMEM;
+	events->client = client;
+	i2c_set_clientdata(client, events);
 
 	/* Off the pad the receiver may not ACK. Do not require an ACK at probe. */
 	name = devm_kasprintf(dev, GFP_KERNEL, "p9412-%s", dev_name(dev));
@@ -453,6 +575,17 @@ static int p9412_probe(struct i2c_client *client)
 	if (IS_ERR(psy))
 		return PTR_ERR(psy);
 
+	events->psy = psy;
+	events->irq = p9412_irq_number(client);
+	if (events->irq > 0) {
+		ret = devm_request_threaded_irq(dev, events->irq, NULL, p9412_irq_thread,
+						IRQF_ONESHOT | IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+						"p9412-rx", events);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot request receiver IRQ\n");
+	} else {
+		dev_warn(dev, "no receiver IRQ, using polled supervision\n");
+	}
 	return device_create_file(dev, &dev_attr_prepare_epp);
 }
 
