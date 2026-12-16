@@ -28,6 +28,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
@@ -164,7 +165,9 @@ struct cs40l26 {
 	struct work_struct play_work;
 	spinlock_t level_lock;		/* protects level */
 	unsigned int level;		/* requested buzz level, 0 = stop */
-	bool playing;
+	bool stop_needed;		/* protected by lock */
+	bool suspended;			/* protected by level_lock */
+	bool dead;			/* protected by level_lock */
 	u32 devid;
 	u32 revid;
 	u32 bst_ipk_ua;
@@ -665,7 +668,23 @@ static int cs40l26_buzz(struct cs40l26 *cs40l26, unsigned int level)
 	if (ret)
 		return ret;
 
+	/* A timeout can mean that playback started but its ACK was lost. */
+	cs40l26->stop_needed = true;
 	return cs40l26_mbox_write(cs40l26, CS40L26_BUZZGEN_INDEX);
+}
+
+static int cs40l26_stop_locked(struct cs40l26 *cs40l26)
+{
+	int ret;
+
+	if (!cs40l26->stop_needed)
+		return 0;
+
+	ret = cs40l26_mbox_write(cs40l26, CS40L26_MBOX_STOP_PLAYBACK);
+	if (!ret)
+		cs40l26->stop_needed = false;
+
+	return ret;
 }
 
 static void cs40l26_play_work(struct work_struct *work)
@@ -680,12 +699,12 @@ static void cs40l26_play_work(struct work_struct *work)
 	mutex_lock(&cs40l26->lock);
 	if (level) {
 		dev_dbg(cs40l26->dev, "buzz level %u\n", level);
-		if (!cs40l26_buzz(cs40l26, level))
-			cs40l26->playing = true;
-	} else if (cs40l26->playing) {
+		if (cs40l26_buzz(cs40l26, level))
+			dev_warn_ratelimited(cs40l26->dev, "failed to start playback\n");
+	} else if (cs40l26->stop_needed) {
 		dev_dbg(cs40l26->dev, "stop\n");
-		cs40l26_mbox_write(cs40l26, CS40L26_MBOX_STOP_PLAYBACK);
-		cs40l26->playing = false;
+		if (cs40l26_stop_locked(cs40l26))
+			dev_warn_ratelimited(cs40l26->dev, "failed to stop playback\n");
 	}
 	mutex_unlock(&cs40l26->lock);
 }
@@ -703,27 +722,88 @@ static int cs40l26_play_effect(struct input_dev *dev, void *data,
 			    effect->u.rumble.weak_magnitude) >> 8;
 
 	spin_lock_irqsave(&cs40l26->level_lock, flags);
+	if (cs40l26->suspended || cs40l26->dead) {
+		int ret = cs40l26->dead ? -ENODEV : -EBUSY;
+
+		spin_unlock_irqrestore(&cs40l26->level_lock, flags);
+		return ret;
+	}
 	cs40l26->level = min(level, CS40L26_BUZZ_LEVEL_MAX);
+	schedule_work(&cs40l26->play_work);
 	spin_unlock_irqrestore(&cs40l26->level_lock, flags);
 
-	schedule_work(&cs40l26->play_work);
-
 	return 0;
+}
+
+static int cs40l26_quiesce(struct cs40l26 *cs40l26)
+{
+	int ret;
+
+	cancel_work_sync(&cs40l26->play_work);
+	mutex_lock(&cs40l26->lock);
+	ret = cs40l26_stop_locked(cs40l26);
+	mutex_unlock(&cs40l26->lock);
+
+	return ret;
 }
 
 static void cs40l26_close(struct input_dev *input)
 {
 	struct cs40l26 *cs40l26 = input_get_drvdata(input);
 
-	cancel_work_sync(&cs40l26->play_work);
-
-	mutex_lock(&cs40l26->lock);
-	if (cs40l26->playing) {
-		cs40l26_mbox_write(cs40l26, CS40L26_MBOX_STOP_PLAYBACK);
-		cs40l26->playing = false;
-	}
-	mutex_unlock(&cs40l26->lock);
+	if (cs40l26_quiesce(cs40l26))
+		dev_warn_ratelimited(cs40l26->dev, "failed to stop on close\n");
 }
+
+static int cs40l26_resume(struct device *dev)
+{
+	struct cs40l26 *cs40l26 = dev_get_drvdata(dev);
+
+	spin_lock_irq(&cs40l26->level_lock);
+	cs40l26->suspended = false;
+	spin_unlock_irq(&cs40l26->level_lock);
+
+	return 0;
+}
+
+static int cs40l26_suspend(struct device *dev)
+{
+	struct cs40l26 *cs40l26 = dev_get_drvdata(dev);
+	int ret;
+
+	/* Close the submission window before draining work on the I2C bus. */
+	spin_lock_irq(&cs40l26->level_lock);
+	cs40l26->suspended = true;
+	cs40l26->level = 0;
+	spin_unlock_irq(&cs40l26->level_lock);
+
+	ret = cs40l26_quiesce(cs40l26);
+	if (ret) {
+		/*
+		 * The DSP did not take STOP, so it may still be driving the
+		 * motor. Refusing suspend would leave it buzzing and fail every
+		 * later suspend after a full mailbox poll. Hold the part in
+		 * reset instead, which turns the amplifier off, and stop taking
+		 * requests until the driver is bound again.
+		 */
+		mutex_lock(&cs40l26->lock);
+		gpiod_set_value_cansleep(cs40l26->reset_gpio, 1);
+		cs40l26->stop_needed = false;
+		mutex_unlock(&cs40l26->lock);
+
+		spin_lock_irq(&cs40l26->level_lock);
+		cs40l26->dead = true;
+		spin_unlock_irq(&cs40l26->level_lock);
+
+		dev_err(cs40l26->dev,
+			"playback could not be stopped (%d), holding the part in reset until rebind\n",
+			ret);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cs40l26_pm_ops, cs40l26_suspend, cs40l26_resume);
 
 static int cs40l26_input_init(struct cs40l26 *cs40l26)
 {
@@ -756,7 +836,8 @@ static void cs40l26_teardown(void *data)
 	struct cs40l26 *cs40l26 = data;
 
 	cancel_work_sync(&cs40l26->play_work);
-	if (cs40l26->dsp.running)
+	/* A part held in reset after a failed STOP has no core to stop */
+	if (cs40l26->dsp.running && !cs40l26->dead)
 		cs_dsp_stop(&cs40l26->dsp);
 	if (cs40l26->dsp.booted)
 		cs_dsp_power_down(&cs40l26->dsp);
@@ -907,6 +988,7 @@ static struct i2c_driver cs40l26_driver = {
 	.driver = {
 		.name = "cs40l26-vibra",
 		.of_match_table = cs40l26_of_match,
+		.pm = pm_sleep_ptr(&cs40l26_pm_ops),
 	},
 	.probe = cs40l26_probe,
 	.id_table = cs40l26_id,
