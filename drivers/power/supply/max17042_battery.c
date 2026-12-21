@@ -1484,7 +1484,7 @@ static int max77759_fg_load_params(struct max17042_chip *chip)
 		if (regmap_read(map, MAX17042_VCELL, &val))
 			val = 0;
 		dev_err(chip->dev, "RepCap still 0 after the model load: %d (VCell %u mV)\n",
-			ret, val * MAX17042_VOLTAGE_LSB / 1000);
+			ret, MAX17042_VOLTAGE_LSB(val) / 1000);
 	}
 
 	return ret;
@@ -1576,7 +1576,7 @@ static bool max77759_fg_cell_low(struct max17042_chip *chip, int *uv)
 	if (regmap_read(chip->regmap, MAX17042_VCELL, &val))
 		return false;	/* let the load try, and report its error */
 
-	*uv = val * MAX17042_VOLTAGE_LSB;
+	*uv = MAX17042_VOLTAGE_LSB(val);
 	return *uv < ve_uv + MAX77759_FG_RETRY_MARGIN_UV;
 }
 
