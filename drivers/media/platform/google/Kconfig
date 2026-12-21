@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+comment "Google media platform drivers"
+
+config VIDEO_GOOGLE_BIGOCEAN
+	tristate "Google BigOcean AV1 decoder (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && HAS_IOMEM && COMMON_CLK
+	select DMA_SHARED_BUFFER
+	select MFD_SYSCON
+	help
+	  Bring-up driver for the AV1 decoder of the Google Tensor G2 (gs201).
+	  It runs frames from complete register images given by user space
+	  through /dev/bigocean, and has no V4L2 interface yet.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called bigocean.

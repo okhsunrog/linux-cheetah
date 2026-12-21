@@ -2107,6 +2107,30 @@
 			status = "disabled";
 		};
 
+		/*
+		 * AV1 decoder and its System MMU. No power domain is described:
+		 * the bootloader leaves BLK_BO on, and the driver checks that
+		 * before the first register access. The decoder comes before
+		 * the System MMU for the same reason as the MFC.
+		 */
+		bigocean: video-codec@1cb00000 {
+			compatible = "google,gs201-bigocean";
+			reg = <0x1cb00000 0x1000>;
+			interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_BO>;
+			iommus = <&sysmmu_bo>;
+			samsung,pmu-syscon = <&pmu_system_controller 0x2884>;
+			status = "disabled";
+		};
+
+		sysmmu_bo: sysmmu@1ca40000 {
+			compatible = "google,gs201-sysmmu";
+			reg = <0x1ca40000 0x10000>;
+			interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <0>;
+			status = "disabled";
+		};
+
 		gpu: gpu@28000000 {
 			compatible = "google,gs201-mali", "arm,mali-valhall-csf";
 			reg = <0x28000000 0x480000>;
