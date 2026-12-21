@@ -3,15 +3,18 @@
 comment "Google media platform drivers"
 
 config VIDEO_GOOGLE_BIGOCEAN
-	tristate "Google BigOcean AV1 decoder (bring-up)"
+	tristate "Google BigOcean AV1 decoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF && COMMON_CLK
 	depends on ARCH_EXYNOS || COMPILE_TEST
-	depends on OF && HAS_IOMEM && COMMON_CLK
-	select DMA_SHARED_BUFFER
+	select MEDIA_CONTROLLER
 	select MFD_SYSCON
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
 	help
-	  Bring-up driver for the AV1 decoder of the Google Tensor G2 (gs201).
-	  It runs frames from complete register images given by user space
-	  through /dev/bigocean, and has no V4L2 interface yet.
+	  V4L2 stateless driver for the AV1 decoder of the Google Tensor G2
+	  (gs201): main profile, 8 and 10 bits, up to 4096x4096, with film
+	  grain.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called bigocean.

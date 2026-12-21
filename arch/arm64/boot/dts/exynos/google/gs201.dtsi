@@ -2117,7 +2117,9 @@
 			compatible = "google,gs201-bigocean";
 			reg = <0x1cb00000 0x1000>;
 			interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_BO>;
+			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_BO>,
+				 <&acpm_ipc GS201_CLK_ACPM_DVFS_MIF>;
+			clock-names = "core", "mif";
 			iommus = <&sysmmu_bo>;
 			samsung,pmu-syscon = <&pmu_system_controller 0x2884>;
 			status = "disabled";
