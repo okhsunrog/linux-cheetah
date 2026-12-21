@@ -371,7 +371,7 @@ static void gs201_pcie_set_iocc(struct gs201_pcie *gp, bool enable)
 		    enable ? "enable" : "disable", gp->sysreg_offset);
 
 	/* AxCACHE[1] = 1 for every master port */
-	dw_pcie_writel_dbi(pci, COHERENCY_CONTROL_3_OFF,
+	dw_pcie_writel_dbi(pci, COHERENCY_CTRL3,
 			   enable ? 0x10101010 : 0);
 
 	regmap_update_bits(gp->sysreg, gp->sysreg_offset,
@@ -397,7 +397,7 @@ static void gs201_pcie_check_iocc(struct gs201_pcie *gp, const char *when)
 	gs201_pcie_set_iocc(gp, true);
 	regmap_read(gp->sysreg, gp->sysreg_offset, &shr);
 	dev_info(pci->dev, "IOCC %s: AxCACHE 0x%08x, shareability 0x%x\n", when,
-		 dw_pcie_readl_dbi(pci, COHERENCY_CONTROL_3_OFF), shr);
+		 dw_pcie_readl_dbi(pci, COHERENCY_CTRL3), shr);
 }
 
 static void gs201_pcie_setup_elbi(struct gs201_pcie *gp)
@@ -494,9 +494,9 @@ static void gs201_pcie_setup_dbi(struct gs201_pcie *gp)
 	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, GS201_PCIE_DEVICE_ID);
 
 	/* Gen3 equalization off: the link is Gen2 at most on this board */
-	dw_pcie_writel_dbi(pci, GEN3_RELATED_OFF,
-			   GEN3_RELATED_OFF_GEN3_EQ_DISABLE |
-			   GEN3_RELATED_OFF_RXEQ_RGRDLESS_RXTS);
+	dw_pcie_writel_dbi(pci, GEN3_CTRL,
+			   GEN3_CTRL_GEN3_EQ_DISABLE |
+			   GEN3_CTRL_RXEQ_RGRDLESS_RXTS);
 
 	dw_pcie_writel_dbi(pci, GS201_DBI_AUX_CLK_FREQ,
 			   GS201_DBI_AUX_CLK_FREQ_26MHZ);

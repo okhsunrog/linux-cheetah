@@ -449,9 +449,9 @@ static void cp_setup_root_port(struct gs201_pcie_cp *cp)
 	 * Training always reaches L0 at 2.5 GT/s first; the port moves to
 	 * the target speed only when told to.
 	 */
-	val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
-	val |= PORT_LOGIC_SPEED_CHANGE;
-	dw_pcie_writel_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL, val);
+	val = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+	val |= SPEED_CHANGE;
+	dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, val);
 }
 
 /* exynos_pcie_setup_rc() for EP_SAMSUNG_MODEM, plus Google's EQ-off write */
@@ -475,7 +475,7 @@ static void cp_setup_dbi(struct gs201_pcie_cp *cp, unsigned int speed)
 	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, 0xecec);	/* EXYNOS + ch 0 */
 
 	/* "EQ off", as Google writes before PERST# release */
-	dw_pcie_writel_dbi(pci, GEN3_RELATED_OFF, 0x12000);
+	dw_pcie_writel_dbi(pci, GEN3_CTRL, 0x12000);
 
 	dw_pcie_writel_dbi(pci, CP_DBI_AUX_CLK_FREQ, CP_DBI_AUX_CLK_26MHZ);
 
@@ -1229,7 +1229,7 @@ static int cp_zuma_link_prepare(struct gs201_pcie_cp *cp, unsigned int speed)
 	cp->phy_on = true;
 
 	/* "EQ off" before PERST# release, as Google (again in cp_setup_dbi()) */
-	dw_pcie_writel_dbi(pci, GEN3_RELATED_OFF, 0x12000);
+	dw_pcie_writel_dbi(pci, GEN3_CTRL, 0x12000);
 	gpiod_set_value_cansleep(cp->perst, 0);
 	fsleep(CP_PERST_DELAY_US);
 
@@ -1246,13 +1246,13 @@ static int cp_zuma_link_prepare(struct gs201_pcie_cp *cp, unsigned int speed)
 		cp_set_iocc(cp, true);
 
 	if (cp->num_lanes == 2) {
-		val = dw_pcie_readl_dbi(pci, PCIE_PORT_LINK_CONTROL);
-		val = (val & ~PORT_LINK_MODE_MASK) | PORT_LINK_MODE_2_LANES;
-		dw_pcie_writel_dbi(pci, PCIE_PORT_LINK_CONTROL, val);
-		val = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
-		val = (val & ~PORT_LOGIC_LINK_WIDTH_MASK) |
-		      PORT_LOGIC_LINK_WIDTH_2_LANES;
-		dw_pcie_writel_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL, val);
+		val = dw_pcie_readl_dbi(pci, PORT_LINK_CTRL);
+		val = (val & ~PORT_LINK_CTRL_LC_MASK) | PORT_LINK_CTRL_LC_2_LANES;
+		dw_pcie_writel_dbi(pci, PORT_LINK_CTRL, val);
+		val = dw_pcie_readl_dbi(pci, LINK_WIDTH_SPEED_CTRL);
+		val = (val & ~LINK_WIDTH_MASK) |
+		      LINK_WIDTH_2_LANES;
+		dw_pcie_writel_dbi(pci, LINK_WIDTH_SPEED_CTRL, val);
 	}
 
 	return 0;
