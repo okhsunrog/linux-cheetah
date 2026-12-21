@@ -2379,6 +2379,7 @@ static const struct exynos5_usbdrd_phy_drvdata exynos2200_usb32drd_phy = {
  */
 static const struct exynos5_usbdrd_phy_drvdata zuma_usb32drd_phy = {
 	.phy_cfg		= phy_cfg_exynos2200,
+	.n_phy_cfg		= ARRAY_SIZE(phy_cfg_exynos2200),
 	.phy_ops		= &exynos2200_usbdrd_phy_ops,
 	.pmu_offset_usbdrd0_phy	= GS101_PHY_CTRL_USB20,
 	.clk_names		= exynos5_clk_names,
@@ -3451,6 +3452,7 @@ static const char * const gs201_regulator_names[] = {
 
 static const struct exynos5_usbdrd_phy_drvdata gs201_usbd31rd_phy = {
 	.phy_cfg			= phy_cfg_gs201,
+	.n_phy_cfg			= ARRAY_SIZE(phy_cfg_gs201),
 	.phy_tunes			= gs201_tunes,
 	.phy_ops			= &gs101_usbdrd_phy_ops,
 	.pmu_offset_usbdrd0_phy		= GS101_PHY_CTRL_USB20,
