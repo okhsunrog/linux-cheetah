@@ -151,6 +151,8 @@ void rcu_sync_enter(struct rcu_sync *rsp)
  */
 void rcu_sync_exit(struct rcu_sync *rsp)
 {
+	bool queue = false;
+
 	WARN_ON_ONCE(READ_ONCE(rsp->gp_state) == GP_IDLE);
 
 	spin_lock_irq(&rsp->rss_lock);
@@ -158,12 +160,21 @@ void rcu_sync_exit(struct rcu_sync *rsp)
 	if (!--rsp->gp_count) {
 		if (rsp->gp_state == GP_PASSED) {
 			WRITE_ONCE(rsp->gp_state, GP_EXIT);
-			rcu_sync_call(rsp);
+			queue = true;
 		} else if (rsp->gp_state == GP_EXIT) {
 			WRITE_ONCE(rsp->gp_state, GP_REPLAY);
 		}
 	}
 	spin_unlock_irq(&rsp->rss_lock);
+
+	/*
+	 * GP_EXIT reserves the callback. A racing last exit can only
+	 * request GP_REPLAY until the callback runs. Queue it with IRQs
+	 * enabled so CPU hotplug does not leave a deferred RCU IPI on
+	 * the last CPU just before system suspend.
+	 */
+	if (queue)
+		rcu_sync_call(rsp);
 }
 
 /**
