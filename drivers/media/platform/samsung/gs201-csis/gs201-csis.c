@@ -1244,6 +1244,7 @@ static int gs201_csis_enum_mbus_code(struct v4l2_subdev *sd,
 }
 
 static int gs201_csis_set_fmt(struct v4l2_subdev *sd,
+			      const struct v4l2_subdev_client_info *ci,
 			      struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *sdf)
 {
@@ -1309,7 +1310,7 @@ static int gs201_csis_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return gs201_csis_set_fmt(sd, state, &sdf);
+	return gs201_csis_set_fmt(sd, NULL, state, &sdf);
 }
 
 static const struct v4l2_subdev_pad_ops gs201_csis_pad_ops = {
