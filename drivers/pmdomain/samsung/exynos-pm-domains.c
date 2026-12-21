@@ -310,7 +310,7 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 		pd->regmap = devm_regmap_init_mmio(dev, base, &reg_config);
 		if (IS_ERR(pd->regmap))
-			return dev_err_probe(dev, PTR_ERR(base),
+			return dev_err_probe(dev, PTR_ERR(pd->regmap),
 					     "failed to init regmap\n");
 	}
 
@@ -351,12 +351,12 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 	ret = pm_genpd_init(&pd->pd, NULL, !on);
 	if (ret)
-		goto unmap;
+		return ret;
 
 	ret = of_genpd_add_provider_simple(np, &pd->pd);
 	if (ret) {
 		pm_genpd_remove(&pd->pd);
-		goto unmap;
+		return ret;
 	}
 
 	if (of_parse_phandle_with_args(np, "power-domains",
@@ -375,10 +375,6 @@ static int exynos_pd_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 	return 0;
-
-unmap:
-	iounmap(pd->base);
-	return ret;
 }
 
 static struct platform_driver exynos_pd_driver = {
