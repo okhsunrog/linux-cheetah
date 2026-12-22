@@ -1705,6 +1705,15 @@
 	status = "okay";
 };
 
+/* AV1 decoder; the power domain is off while it is idle */
+&bigocean {
+	status = "okay";
+};
+
+&sysmmu_bo {
+	status = "okay";
+};
+
 &sysmmu_mfc1 {
 	status = "okay";
 };

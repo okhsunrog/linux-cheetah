@@ -1373,6 +1373,16 @@
 		};
 
 		/* Camera block (CSIS): routing system registers [Google GPL DT] */
+		cmu_csis: clock-controller@1a400000 {
+			compatible = "google,gs201-cmu-csis";
+			reg = <0x1a400000 0x10000>, <0x1a520000 0x10000>,
+			      <0x1a550000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1";
+			clocks = <&cmu_top CLK_DOUT_CMU_CSIS_NOC>;
+			clock-names = "bus";
+			power-domains = <&pd_csis>;
+		};
+
 		sysreg_csis: syscon@1a420000 {
 			compatible = "google,gs201-csis-sysreg", "syscon";
 			reg = <0x1a420000 0x10000>;
@@ -1398,6 +1408,7 @@
 			google,csis-link = <0>;
 			google,wdma-context = <0>;
 			google,csis-sysreg = <&sysreg_csis>;
+			power-domains = <&pd_csis>;
 			status = "disabled";
 
 			port {
@@ -1421,6 +1432,7 @@
 			google,csis-link = <1>;
 			google,wdma-context = <0>;
 			google,csis-sysreg = <&sysreg_csis>;
+			power-domains = <&pd_csis>;
 			status = "disabled";
 
 			port {
@@ -1449,6 +1461,7 @@
 			google,csis-link = <2>;
 			google,wdma-context = <0>;
 			google,csis-sysreg = <&sysreg_csis>;
+			power-domains = <&pd_csis>;
 			status = "disabled";
 
 			port {
@@ -1477,6 +1490,7 @@
 			google,csis-link = <4>;
 			google,wdma-context = <0>;
 			google,csis-sysreg = <&sysreg_csis>;
+			power-domains = <&pd_csis>;
 			status = "disabled";
 
 			port {
@@ -1491,6 +1505,7 @@
 			#phy-cells = <1>;
 			samsung,pmu-syscon = <&pmu_system_controller 0x3ebc>;
 			google,reset-sysreg = <&sysreg_csis 0x500>;
+			power-domains = <&pd_csis>;
 			status = "disabled";
 		};
 
@@ -1897,6 +1912,147 @@
 			clocks = <&oscclk>;
 			clock-names = "clkout0";
 			google,pmu-intr-gen-syscon = <&pmu_intr_gen>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x18060000 0x10000>;
+
+			/*
+			 * Power domains, all left on by the bootloader. Only
+			 * "bo" has a user; the others are the camera pipeline
+			 * (csis, pdp, ipp, g3aa, itp, dns, mcsc, gdc, tnr), g2d
+			 * with the JPEG codec, tpu and aur. A driver for one of
+			 * them also needs its clock controller: that loses its
+			 * registers, and the S2MPU comes back blocking DMA.
+			 */
+			pd_g3d: power-domain@1e00 {
+				compatible = "google,gs101-pd";
+				reg = <0x1e00 0x80>;
+				#power-domain-cells = <0>;
+				label = "g3d";
+				samsung,dtzpc = <&dtzpc_g3d>;
+			};
+
+			pd_embedded_g3d: power-domain@2000 {
+				compatible = "google,gs101-pd";
+				reg = <0x2000 0x80>;
+				#power-domain-cells = <0>;
+				power-domains = <&pd_g3d>;
+				label = "embedded_g3d";
+			};
+
+			pd_g2d: power-domain@2300 {
+				compatible = "google,gs101-pd";
+				reg = <0x2300 0x80>;
+				#power-domain-cells = <0>;
+				label = "g2d";
+				samsung,dtzpc = <&dtzpc_g2d>;
+			};
+
+			pd_mfc: power-domain@2380 {
+				compatible = "google,gs101-pd";
+				reg = <0x2380 0x80>;
+				#power-domain-cells = <0>;
+				label = "mfc";
+				samsung,dtzpc = <&dtzpc_mfc>;
+			};
+
+			pd_csis: power-domain@2400 {
+				compatible = "google,gs101-pd";
+				reg = <0x2400 0x80>;
+				#power-domain-cells = <0>;
+				label = "csis";
+				samsung,dtzpc = <&dtzpc_csis>;
+			};
+
+			pd_pdp: power-domain@2480 {
+				compatible = "google,gs101-pd";
+				reg = <0x2480 0x80>;
+				#power-domain-cells = <0>;
+				label = "pdp";
+				samsung,dtzpc = <&dtzpc_pdp>;
+			};
+
+			pd_dns: power-domain@2500 {
+				compatible = "google,gs101-pd";
+				reg = <0x2500 0x80>;
+				#power-domain-cells = <0>;
+				label = "dns";
+				samsung,dtzpc = <&dtzpc_dns>;
+				power-domains = <&pd_itp>;
+			};
+
+			pd_g3aa: power-domain@2580 {
+				compatible = "google,gs101-pd";
+				reg = <0x2580 0x80>;
+				#power-domain-cells = <0>;
+				label = "g3aa";
+				samsung,dtzpc = <&dtzpc_g3aa>;
+			};
+
+			pd_ipp: power-domain@2600 {
+				compatible = "google,gs101-pd";
+				reg = <0x2600 0x80>;
+				#power-domain-cells = <0>;
+				label = "ipp";
+				samsung,dtzpc = <&dtzpc_ipp>;
+				power-domains = <&pd_pdp>;
+			};
+
+			pd_itp: power-domain@2680 {
+				compatible = "google,gs101-pd";
+				reg = <0x2680 0x80>;
+				#power-domain-cells = <0>;
+				label = "itp";
+				samsung,dtzpc = <&dtzpc_itp>;
+			};
+
+			pd_mcsc: power-domain@2700 {
+				compatible = "google,gs101-pd";
+				reg = <0x2700 0x80>;
+				#power-domain-cells = <0>;
+				label = "mcsc";
+				samsung,dtzpc = <&dtzpc_mcsc>;
+			};
+
+			pd_gdc: power-domain@2780 {
+				compatible = "google,gs101-pd";
+				reg = <0x2780 0x80>;
+				#power-domain-cells = <0>;
+				label = "gdc";
+				samsung,dtzpc = <&dtzpc_gdc>;
+			};
+
+			pd_tnr: power-domain@2800 {
+				compatible = "google,gs101-pd";
+				reg = <0x2800 0x80>;
+				#power-domain-cells = <0>;
+				label = "tnr";
+				samsung,dtzpc = <&dtzpc_tnr>;
+			};
+
+			pd_bo: power-domain@2880 {
+				compatible = "google,gs101-pd";
+				reg = <0x2880 0x80>;
+				#power-domain-cells = <0>;
+				label = "bo";
+				samsung,dtzpc = <&dtzpc_bo>;
+			};
+
+			pd_tpu: power-domain@2900 {
+				compatible = "google,gs101-pd";
+				reg = <0x2900 0x80>;
+				#power-domain-cells = <0>;
+				label = "tpu";
+				samsung,dtzpc = <&dtzpc_tpu>;
+			};
+
+			pd_aur: power-domain@2980 {
+				compatible = "google,gs101-pd";
+				reg = <0x2980 0x80>;
+				#power-domain-cells = <0>;
+				label = "aur";
+				samsung,dtzpc = <&dtzpc_aur>;
+			};
 
 			syscon-poweroff {
 				compatible = "syscon-poweroff";
@@ -2004,12 +2160,6 @@
 		};
 
 		/*
-		 * No power-domains: the bootloader leaves both G3D power domains
-		 * (pd_g3d, pd_embedded_g3d) on, and nothing in Linux turns them
-		 * off yet. Their on/off sequence needs EL3 calls that the generic
-		 * Exynos power domain driver does not make.
-		 */
-		/*
 		 * DECON0 and the DPP0 read DMA it scans out through. No
 		 * power-domains, as for dsi0: nothing may power the DPU down
 		 * while DECON runs.
@@ -2055,13 +2205,9 @@
 		};
 
 		/*
-		 * MFC v15.6 video codec. CMU_MFC is not described yet, so the
-		 * block runs on the power domain the bootloader leaves on. Its
-		 * rate (and voltage) is the ACPM firmware's MFC DVFS domain.
-		 * CMU_TOP's gout_cmu_mfc_mfc gate feeds the block too and stays
-		 * on only because the boards boot with clk_ignore_unused:
-		 * without that flag the first register access would hit an
-		 * unclocked block.
+		 * MFC v15.6 video codec. Its rate (and voltage) is the ACPM
+		 * firmware's MFC DVFS domain. CMU_MFC and the two S2MPUs lose
+		 * their registers with the power domain.
 		 *
 		 * A board either enables the two System MMUs and reserves bus
 		 * addresses for the firmware (iommu-addresses in a
@@ -2069,22 +2215,40 @@
 		 * and gives the firmware and its buffers a memory-region below
 		 * 4 GiB.
 		 */
+		cmu_mfc: clock-controller@1c800000 {
+			compatible = "google,gs201-cmu-mfc";
+			reg = <0x1c800000 0x10000>, <0x1c890000 0x10000>,
+			      <0x1c8c0000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1";
+			#clock-cells = <1>;
+			clocks = <&oscclk>, <&cmu_top CLK_DOUT_CMU_MFC_MFC>;
+			clock-names = "oscclk", "bus";
+			power-domains = <&pd_mfc>;
+		};
+
+		dtzpc_mfc: access-controller@1c810000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1c810000 0x10000>;
+			status = "disabled";
+		};
+
 		mfc: video-codec@1c8d0000 {
 			compatible = "google,gs201-mfc";
 			reg = <0x1c8d0000 0x10000>;
 			interrupts = <GIC_SPI 504 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_MFC>;
-			clock-names = "mfc";
+			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_MFC>,
+				 <&cmu_mfc CLK_MOUT_MFC_MFC_USER>;
+			clock-names = "mfc", "bus";
 			iommus = <&sysmmu_mfc0>, <&sysmmu_mfc1>;
+			power-domains = <&pd_mfc>;
 			status = "disabled";
 		};
 
 		/*
 		 * The two System MMUs (v8.1) in front of the MFC's two AXI
-		 * masters. They share the MFC's power domain, which the
-		 * bootloader leaves on, and CMU_MFC is not described, so they
-		 * have no clocks here. Each also has a secure half (0x1c880000,
-		 * 0x1c8b0000; SPI 508, 511) for protected video, not used.
+		 * masters, in its power domain. Each also has a secure half
+		 * (0x1c880000, 0x1c8b0000; SPI 508, 511) for protected video,
+		 * not used.
 		 *
 		 * After the MFC on purpose: the devices are created in this
 		 * order, before the IOMMU core listens for new ones, so the
@@ -2095,7 +2259,10 @@
 			compatible = "google,gs201-sysmmu";
 			reg = <0x1c870000 0x10000>;
 			interrupts = <GIC_SPI 507 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cmu_mfc CLK_MOUT_MFC_MFC_USER>;
+			clock-names = "sysmmu";
 			#iommu-cells = <0>;
+			power-domains = <&pd_mfc>;
 			status = "disabled";
 		};
 
@@ -2103,25 +2270,206 @@
 			compatible = "google,gs201-sysmmu";
 			reg = <0x1c8a0000 0x10000>;
 			interrupts = <GIC_SPI 510 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cmu_mfc CLK_MOUT_MFC_MFC_USER>;
+			clock-names = "sysmmu";
 			#iommu-cells = <0>;
+			power-domains = <&pd_mfc>;
 			status = "disabled";
 		};
 
 		/*
-		 * AV1 decoder and its System MMU. No power domain is described:
-		 * the bootloader leaves BLK_BO on, and the driver checks that
-		 * before the first register access. The decoder comes before
-		 * the System MMU for the same reason as the MFC.
+		 * Blocks without a user in Linux: their power domains go off after
+		 * boot. The clock controllers are here for the way there, and
+		 * because genpd turns some on again when the system resumes.
 		 */
+		cmu_g3aa: clock-controller@1a800000 {
+			compatible = "google,gs201-cmu-g3aa";
+			reg = <0x1a800000 0x10000>, <0x1a8a0000 0x10000>;
+			reg-names = "cmu", "s2mpu0";
+			power-domains = <&pd_g3aa>;
+		};
+
+		cmu_pdp: clock-controller@1aa00000 {
+			compatible = "google,gs201-cmu-pdp";
+			reg = <0x1aa00000 0x10000>;
+			reg-names = "cmu";
+			power-domains = <&pd_pdp>;
+		};
+
+		cmu_ipp: clock-controller@1ac00000 {
+			compatible = "google,gs201-cmu-ipp";
+			reg = <0x1ac00000 0x10000>, <0x1ad20000 0x10000>;
+			reg-names = "cmu", "s2mpu0";
+			power-domains = <&pd_ipp>;
+		};
+
+		cmu_dns: clock-controller@1b000000 {
+			compatible = "google,gs201-cmu-dns";
+			reg = <0x1b000000 0x10000>, <0x1b0a0000 0x10000>;
+			reg-names = "cmu", "s2mpu0";
+			power-domains = <&pd_dns>;
+		};
+
+		cmu_itp: clock-controller@1b400000 {
+			compatible = "google,gs201-cmu-itp";
+			reg = <0x1b400000 0x10000>;
+			reg-names = "cmu";
+			power-domains = <&pd_itp>;
+		};
+
+		cmu_mcsc: clock-controller@1b700000 {
+			compatible = "google,gs201-cmu-mcsc";
+			reg = <0x1b700000 0x10000>, <0x1b7a0000 0x10000>,
+			      <0x1b7d0000 0x10000>, <0x1b800000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1", "s2mpu2";
+			power-domains = <&pd_mcsc>;
+		};
+
+		cmu_tnr: clock-controller@1bc00000 {
+			compatible = "google,gs201-cmu-tnr";
+			reg = <0x1bc00000 0x10000>, <0x1bc90000 0x10000>,
+			      <0x1bcc0000 0x10000>, <0x1bcf0000 0x10000>,
+			      <0x1bd20000 0x10000>, <0x1bd50000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1", "s2mpu2",
+				    "s2mpu3", "s2mpu4";
+			power-domains = <&pd_tnr>;
+		};
+
+		cmu_g2d: clock-controller@1c600000 {
+			compatible = "google,gs201-cmu-g2d";
+			reg = <0x1c600000 0x10000>, <0x1c680000 0x10000>,
+			      <0x1c6b0000 0x10000>, <0x1c730000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1", "s2mpu2";
+			power-domains = <&pd_g2d>;
+		};
+
+		cmu_tpu: clock-controller@1cc00000 {
+			compatible = "google,gs201-cmu-tpu";
+			reg = <0x1cc00000 0x10000>, <0x1cc60000 0x10000>;
+			reg-names = "cmu", "s2mpu0";
+			power-domains = <&pd_tpu>;
+		};
+
+		cmu_gdc: clock-controller@1d000000 {
+			compatible = "google,gs201-cmu-gdc";
+			reg = <0x1d000000 0x10000>, <0x1d0c0000 0x10000>,
+			      <0x1d0f0000 0x10000>, <0x1d120000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1", "s2mpu2";
+			power-domains = <&pd_gdc>;
+		};
+
+		cmu_aur: clock-controller@25a00000 {
+			compatible = "google,gs201-cmu-aur";
+			reg = <0x25a00000 0x10000>, <0x25a70000 0x10000>,
+			      <0x25aa0000 0x10000>;
+			reg-names = "cmu", "s2mpu0", "s2mpu1";
+			power-domains = <&pd_aur>;
+		};
+
+		/* D_TZPC of the power domains without a user: access rights, saved by the firmware */
+		dtzpc_csis: access-controller@1a410000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1a410000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_g3aa: access-controller@1a810000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1a810000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_pdp: access-controller@1aa10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1aa10000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_ipp: access-controller@1ac10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1ac10000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_dns: access-controller@1b010000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1b010000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_itp: access-controller@1b410000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1b410000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_mcsc: access-controller@1b710000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1b710000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_tnr: access-controller@1bc10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1bc10000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_g2d: access-controller@1c610000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1c610000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_tpu: access-controller@1cc10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1cc10000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_gdc: access-controller@1d010000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1d010000 0x10000>;
+			status = "disabled";
+		};
+
+		dtzpc_aur: access-controller@25a10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x25a10000 0x10000>;
+			status = "disabled";
+		};
+
+		/*
+		 * BLK_BO, the AV1 decoder. Its clock controller, System MMU and
+		 * S2MPU lose their registers with the power domain.
+		 */
+		cmu_bo: clock-controller@1ca00000 {
+			compatible = "google,gs201-cmu-bo";
+			reg = <0x1ca00000 0x10000>, <0x1ca60000 0x10000>;
+			reg-names = "cmu", "s2mpu";
+			#clock-cells = <1>;
+			clocks = <&oscclk>, <&cmu_top CLK_DOUT_CMU_BO_NOC>;
+			clock-names = "oscclk", "bus";
+			power-domains = <&pd_bo>;
+		};
+
+		dtzpc_bo: access-controller@1ca10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x1ca10000 0x10000>;
+			status = "disabled";
+		};
+
+		/* Before its System MMU, as the MFC is. */
 		bigocean: video-codec@1cb00000 {
 			compatible = "google,gs201-bigocean";
 			reg = <0x1cb00000 0x1000>;
 			interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_BO>,
-				 <&acpm_ipc GS201_CLK_ACPM_DVFS_MIF>;
-			clock-names = "core", "mif";
+				 <&acpm_ipc GS201_CLK_ACPM_DVFS_MIF>,
+				 <&cmu_bo CLK_MOUT_BO_NOC_USER>;
+			clock-names = "core", "mif", "bus";
 			iommus = <&sysmmu_bo>;
-			samsung,pmu-syscon = <&pmu_system_controller 0x2884>;
+			power-domains = <&pd_bo>;
 			status = "disabled";
 		};
 
@@ -2129,7 +2477,29 @@
 			compatible = "google,gs201-sysmmu";
 			reg = <0x1ca40000 0x10000>;
 			interrupts = <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&cmu_bo CLK_MOUT_BO_NOC_USER>;
+			clock-names = "sysmmu";
 			#iommu-cells = <0>;
+			power-domains = <&pd_bo>;
+			status = "disabled";
+		};
+
+		/*
+		 * The GPU's cores have a power domain of their own inside that of
+		 * the rest. ACPM sets the rates of the PLLs in CMU_G3D, but the
+		 * registers are lost with the domain and Linux puts them back.
+		 */
+		cmu_g3d: clock-controller@27f00000 {
+			compatible = "google,gs201-cmu-g3d";
+			reg = <0x27f00000 0x10000>, <0x20080000 0x1000>;
+			reg-names = "cmu", "s2mpu";
+			power-domains = <&pd_g3d>, <&pd_embedded_g3d>;
+			power-domain-names = "top", "cores";
+		};
+
+		dtzpc_g3d: access-controller@27f10000 {
+			compatible = "google,gs201-dtzpc";
+			reg = <0x27f10000 0x10000>;
 			status = "disabled";
 		};
 
@@ -2143,6 +2513,8 @@
 			clocks = <&acpm_ipc GS201_CLK_ACPM_GPU>;
 			clock-names = "core";
 			operating-points-v2 = <&gpu_opp_table>;
+			power-domains = <&pd_g3d>, <&pd_embedded_g3d>;
+			power-domain-names = "top", "cores";
 			#cooling-cells = <2>;
 			status = "disabled";
 		};
