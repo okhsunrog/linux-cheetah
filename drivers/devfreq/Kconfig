@@ -73,6 +73,18 @@ config DEVFREQ_GOV_PASSIVE
 	  through sysfs entries. The passive governor recommends that
 	  devfreq device uses the OPP table to get the frequency/voltage.
 
+config DEVFREQ_GOV_GPU_LOAD
+	tristate "GPU load"
+	help
+	  Keeps a GPU busy for a set share of the time instead of asking for
+	  the highest rate once a threshold is crossed, as Simple Ondemand
+	  does. Meant for devices whose GPU draws the frames of a compositor.
+
+	  Select it in the device's "governor" file in sysfs.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called governor_gpu_load.
+
 comment "DEVFREQ Drivers"
 
 config ARM_EXYNOS_BUS_DEVFREQ
