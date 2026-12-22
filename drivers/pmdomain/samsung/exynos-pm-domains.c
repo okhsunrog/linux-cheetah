@@ -69,7 +69,8 @@ static int exynos_pd_access_controller_power(struct exynos_pm_domain *pd,
 static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 {
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
-	u32 timeout, pwr;
+	unsigned int val;
+	u32 pwr;
 	int err;
 
 	if (!power_on) {
@@ -91,24 +92,13 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 		return err;
 	}
 
-	/* Wait max 1ms */
-	timeout = 10;
-	while (timeout-- > 0) {
-		unsigned int val;
-
-		err = regmap_read(pd->regmap, pd->status_reg, &val);
-		if (err || ((val & pd->cfg->local_pwr_cfg) != pwr)) {
-			cpu_relax();
-			usleep_range(80, 100);
-			continue;
-		}
-
-		break;
-	}
-
-	if (!timeout && !err)
-		/* Only return timeout if no other error also occurred. */
-		err = -ETIMEDOUT;
+	/*
+	 * Most domains take well under 1 ms. That of the GPU on GS201 also
+	 * switches its supplies, which takes several.
+	 */
+	err = regmap_read_poll_timeout(pd->regmap, pd->status_reg, val,
+				       (val & pd->cfg->local_pwr_cfg) == pwr,
+				       50, 20 * USEC_PER_MSEC);
 	if (err) {
 		dev_err(pd->dev, "Power domain %s %sable failed: %d\n",
 			domain->name, power_on ? "en" : "dis", err);
