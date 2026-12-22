@@ -11,11 +11,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
-#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/regmap.h>
 #include <linux/slab.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
@@ -24,7 +22,6 @@
 #include "bigocean.h"
 
 #define BIGO_NAME		"bigocean"
-#define BIGO_PD_STATUS_ON	BIT(0)
 #define BIGO_TIMEOUT_MS		500
 #define BIGO_AUTOSUSPEND_MS	100
 #define BIGO_MIN_SIZE		16
@@ -800,29 +797,12 @@ err_v4l2:
 	return ret;
 }
 
-/* A register access with the power domain off resets the SoC. */
-static int bigo_check_power(struct device *dev)
-{
-	struct regmap *pmu;
-	unsigned int reg, val;
-	int ret;
-
-	pmu = syscon_regmap_lookup_by_phandle_args(dev->of_node, "samsung,pmu-syscon", 1, &reg);
-	if (IS_ERR(pmu))
-		return dev_err_probe(dev, PTR_ERR(pmu), "no PMU regmap\n");
-	ret = regmap_read(pmu, reg, &val);
-	if (ret)
-		return dev_err_probe(dev, ret, "no power domain status\n");
-	if (!(val & BIGO_PD_STATUS_ON))
-		return dev_err_probe(dev, -ENXIO, "power domain is off (%#x)\n", val);
-	return 0;
-}
-
 static int bigo_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct bigo_dev *bigo;
 	int irq, ret;
+	u32 product;
 
 	bigo = devm_kzalloc(dev, sizeof(*bigo), GFP_KERNEL);
 	if (!bigo)
@@ -832,9 +812,6 @@ static int bigo_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&bigo->watchdog, bigo_watchdog);
 	platform_set_drvdata(pdev, bigo);
 
-	ret = bigo_check_power(dev);
-	if (ret)
-		return ret;
 	bigo->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(bigo->base))
 		return PTR_ERR(bigo->base);
@@ -844,6 +821,9 @@ static int bigo_probe(struct platform_device *pdev)
 	bigo->mif = devm_clk_get_optional(dev, "mif");
 	if (IS_ERR(bigo->mif))
 		return dev_err_probe(dev, PTR_ERR(bigo->mif), "no memory clock\n");
+	bigo->bus = devm_clk_get(dev, "bus");
+	if (IS_ERR(bigo->bus))
+		return dev_err_probe(dev, PTR_ERR(bigo->bus), "no bus clock\n");
 	ret = clk_set_rate(bigo->clk, bigo_levels[0].rate);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot set the clock\n");
@@ -866,11 +846,16 @@ static int bigo_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot power up\n");
+	product = readl(bigo->base + BIGO_REG_PRODUCT);
+	pm_runtime_put_autosuspend(dev);
+
 	ret = bigo_register(bigo);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot register\n");
-	dev_info(dev, "AV1 decoder %#x as %s\n", readl(bigo->base + BIGO_REG_PRODUCT),
-		 video_device_node_name(&bigo->vdev));
+	dev_info(dev, "AV1 decoder %#x as %s\n", product, video_device_node_name(&bigo->vdev));
 	return 0;
 }
 
@@ -889,15 +874,23 @@ static void bigo_remove(struct platform_device *pdev)
 	pm_runtime_suspend(&pdev->dev);
 }
 
-/* The power domain stays on; only the clocks go down. */
+/* Every job writes all registers, so there is nothing to save when the power domain goes off. */
 static int bigo_runtime_suspend(struct device *dev)
 {
-	return bigo_set_level(dev_get_drvdata(dev), 0);
+	struct bigo_dev *bigo = dev_get_drvdata(dev);
+	int ret;
+
+	ret = bigo_set_level(bigo, 0);
+	if (!ret)
+		clk_disable_unprepare(bigo->bus);
+	return ret;
 }
 
 static int bigo_runtime_resume(struct device *dev)
 {
-	return 0;
+	struct bigo_dev *bigo = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(bigo->bus);
 }
 
 static int bigo_suspend(struct device *dev)

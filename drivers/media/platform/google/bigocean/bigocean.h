@@ -100,6 +100,7 @@ struct bigo_dev {
 	void __iomem *base;
 	struct clk *clk;
 	struct clk *mif;		/* memory interface, optional */
+	struct clk *bus;		/* keeps the clock controller up */
 	struct v4l2_device v4l2_dev;
 	struct media_device mdev;
 	struct video_device vdev;

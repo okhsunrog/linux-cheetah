@@ -8,7 +8,6 @@ config VIDEO_GOOGLE_BIGOCEAN
 	depends on VIDEO_DEV && OF && COMMON_CLK
 	depends on ARCH_EXYNOS || COMPILE_TEST
 	select MEDIA_CONTROLLER
-	select MFD_SYSCON
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG
 	help
