@@ -808,6 +808,7 @@ static void gs_decon_flip_done_locked(struct gs_decon *dc, bool late)
 		dc->flip_latency_us_sum += us;
 		dc->flip_latency_n++;
 		dc->flip_latency_us_max = max(dc->flip_latency_us_max, us);
+		cancel_delayed_work(&dc->flip_timeout);
 	}
 	gs_decon_send_event_locked(dc);
 }
@@ -979,7 +980,12 @@ static void gs_decon_flip_timeout(struct work_struct *work)
 	unsigned long flags;
 
 	spin_lock_irqsave(&dc->lock, flags);
-	if (dc->flip_pending) {
+	/*
+	 * The work can have started as its flip completed, and wait here while
+	 * the next one is requested: that one has just begun.
+	 */
+	if (dc->flip_pending && dc->event &&
+	    ktime_ms_delta(ktime_get(), dc->flip_armed) >= GS_DECON_FLIP_TIMEOUT_MS / 2) {
 		dc->flip_pending = false;
 		dc->flip_timeouts++;
 		if (dc->wake == WAKE_BLACK || dc->wake == WAKE_PLANE) {
