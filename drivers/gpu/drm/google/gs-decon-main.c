@@ -76,6 +76,7 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_debugfs_crc.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -146,6 +147,13 @@
 #define RDMA_BASEADDR_Y8		0x0040
 #define RDMA_SRC_STRIDE_1		0x0054
 #define DMA_SHD_OFFSET			0x0400
+
+/* The DSI interface of the DECON_SUB block: a checksum of what goes out */
+#define DSIMIF_CRC_CON			0x0080
+#define CRC_START			BIT(0)
+#define DSIMIF_CRC_DATA_R		0x0084
+#define DSIMIF_CRC_DATA_G		0x0088
+#define DSIMIF_CRC_DATA_B		0x008c
 
 /*
  * What the driver writes on a flip: every window, the global registers
@@ -427,6 +435,8 @@ struct gs_decon {
 	const struct gs_decon_soc_data *soc;
 	void __iomem *regs;
 	void __iomem *dma;
+	/* optional, for frame checksums (debugfs crc) */
+	void __iomem *dsimif;
 	int irq_fs;
 	int irq_fd;
 	int irq_extra;
@@ -518,6 +528,8 @@ struct gs_decon {
 	bool in_flight;
 	/* DSIM underruns, counted at frame done */
 	u64 underruns;
+	/* a frame checksum is read at each frame done */
+	bool crc_on;
 	u64 flips;
 	u64 flip_timeouts;
 	/* flips completed at frame done, i.e. after a late latch */
@@ -880,6 +892,15 @@ static irqreturn_t gs_decon_fd_irq(int irq, void *data)
 	dc->in_flight = false;
 	dc->last_busy = ktime_get();
 	WRITE_ONCE(dc->fd_seq, dc->fd_seq + 1);
+	if (dc->crc_on) {
+		u32 crcs[] = {
+			readl(dc->dsimif + DSIMIF_CRC_DATA_R),
+			readl(dc->dsimif + DSIMIF_CRC_DATA_G),
+			readl(dc->dsimif + DSIMIF_CRC_DATA_B),
+		};
+
+		drm_crtc_add_crc_entry(&dc->crtc, true, dc->fd_seq, crcs);
+	}
 	if (dc->dsim && gs_dsim_take_underrun(dc->dsim))
 		dc->underruns++;
 	if (dc->kms) {
@@ -1865,6 +1886,47 @@ static int gs_crtc_get_prop(struct drm_crtc *crtc, const struct drm_crtc_state *
 	return 0;
 }
 
+/* Frame checksums, debugfs dri/N/crtc-0/crc: "auto" or "none" */
+
+static int gs_decon_crc_source(const char *source, bool *on)
+{
+	*on = source && !strcmp(source, "auto");
+
+	return !source || *on || !strcmp(source, "none") ? 0 : -EINVAL;
+}
+
+static int gs_decon_verify_crc_source(struct drm_crtc *crtc, const char *source,
+				      size_t *values_cnt)
+{
+	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	bool on;
+
+	*values_cnt = 3;
+
+	return dc->dsimif ? gs_decon_crc_source(source, &on) : -ENODEV;
+}
+
+static int gs_decon_set_crc_source(struct drm_crtc *crtc, const char *source)
+{
+	struct gs_decon *dc = drm_to_decon(crtc->dev);
+	unsigned long flags;
+	bool on;
+	int ret;
+
+	if (!dc->dsimif)
+		return -ENODEV;
+	ret = gs_decon_crc_source(source, &on);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&dc->lock, flags);
+	writel(on ? CRC_START : 0, dc->dsimif + DSIMIF_CRC_CON);
+	dc->crc_on = on;
+	spin_unlock_irqrestore(&dc->lock, flags);
+
+	return 0;
+}
+
 static const struct drm_crtc_funcs gs_decon_crtc_funcs = {
 	.atomic_create_state = gs_crtc_create_state,
 	.destroy = drm_crtc_cleanup,
@@ -1876,6 +1938,8 @@ static const struct drm_crtc_funcs gs_decon_crtc_funcs = {
 	.atomic_set_property = gs_crtc_set_prop,
 	.enable_vblank = gs_decon_enable_vblank,
 	.disable_vblank = gs_decon_disable_vblank,
+	.set_crc_source = gs_decon_set_crc_source,
+	.verify_crc_source = gs_decon_verify_crc_source,
 };
 
 static int gs_decon_connector_get_modes(struct drm_connector *connector)
@@ -2324,6 +2388,11 @@ static int gs_decon_probe(struct platform_device *pdev)
 	dc->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
 	if (IS_ERR(dc->dma))
 		return PTR_ERR(dc->dma);
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "dsimif")) {
+		dc->dsimif = devm_platform_ioremap_resource_byname(pdev, "dsimif");
+		if (IS_ERR(dc->dsimif))
+			return PTR_ERR(dc->dsimif);
+	}
 
 	/* the full dump for the debug stages; probe may be deferred often */
 	if (stage < GS_DECON_STAGE_KMS) {
