@@ -871,6 +871,7 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct sysmmu_drvdata *data;
 	struct resource *res;
+	bool gs201;
 
 	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
@@ -905,12 +906,13 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 		return PTR_ERR(data->pclk);
 
 	/*
-	 * The gs201 clock controllers of the multimedia blocks are not
+	 * Most gs201 clock controllers of the multimedia blocks are not
 	 * described; their bus clocks gate themselves and need no driver.
 	 */
-	data->no_bypass = of_device_is_compatible(dev->of_node,
-						  "google,gs201-sysmmu");
-	if (!data->no_bypass && !data->clk && (!data->aclk || !data->pclk)) {
+	gs201 = of_device_is_compatible(dev->of_node, "google,gs201-sysmmu");
+	/* In a power domain the registers are gone when it is suspended. */
+	data->no_bypass = gs201 && !dev->pm_domain;
+	if (!gs201 && !data->clk && (!data->aclk || !data->pclk)) {
 		dev_err(dev, "Failed to get device clock(s)!\n");
 		return -ENOSYS;
 	}
