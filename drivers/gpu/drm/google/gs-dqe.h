@@ -23,6 +23,7 @@ struct gs_crtc_state {
 #define GS_DQE_SHADOW		BIT(28)
 /* GS201 DMA uses byte order. XR30/AR30 need BGRA1010102, not ID 19. */
 #define GS_DMA_XRGB8888		4
+#define GS_DMA_XBGR8888		5
 #define GS_DMA_BGRA1010102	16
 
 #define GS_DPP_PIXEL_ALPHA	BIT(7)

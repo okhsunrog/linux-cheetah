@@ -133,6 +133,7 @@
 #define RDMA_ENABLE			0x0000
 #define RDMA_IN_CTRL_0			0x0008
 #define IDMA_IMG_FORMAT			GENMASK(13, 8)
+#define IDMA_AFBC_EN			BIT(1)
 /*
  * Google's regs-dpp.h names the formats by byte order in memory, so its
  * "BGRX8888" (4) is DRM_FORMAT_XRGB8888, and the bootloader's "BGRA8888"
@@ -145,7 +146,17 @@
 #define RDMA_SRC_OFFSET			0x0014
 #define RDMA_IMG_SIZE			0x0018
 #define RDMA_BASEADDR_Y8		0x0040
+/* AFBC: the payload's base, which the header's offsets count from */
+#define RDMA_BASEADDR_C8		0x0044
 #define RDMA_SRC_STRIDE_1		0x0054
+/* restarts the AFBC decoder when a block takes more cycles than this */
+#define RDMA_RECOVERY_CTRL		0x0070
+#define IDMA_RECOVERY_NUM		GENMASK(31, 1)
+#define IDMA_RECOVERY_EN		BIT(0)
+#define RDMA_IRQ			0x0004
+#define IDMA_FBC_ERR_IRQ		BIT(23)
+#define IDMA_RECOVERY_TRG_IRQ		BIT(22)
+#define IDMA_CONFIG_ERR_IRQ		BIT(21)
 #define DMA_SHD_OFFSET			0x0400
 
 /* The DSI interface of the DECON_SUB block: a checksum of what goes out */
@@ -154,6 +165,10 @@
 #define DSIMIF_CRC_DATA_R		0x0084
 #define DSIMIF_CRC_DATA_G		0x0088
 #define DSIMIF_CRC_DATA_B		0x008c
+
+/* The AFBC superblock: 16x16 pixels, a 16-byte header, 4 bytes per pixel */
+#define AFBC_BLOCK			16
+#define AFBC_HEADER_SIZE		16
 
 /*
  * What the driver writes on a flip: every window, the global registers
@@ -370,6 +385,8 @@ struct gs_decon_soc_data {
 	bool vt_switch_fbdev_only;
 	/* frames only on change, vblank from the TE interrupt */
 	bool frames_on_change;
+	/* DPP0 can read AFBC */
+	bool afbc;
 };
 
 static const struct gs_decon_soc_data gs201_decon_data = {
@@ -381,6 +398,7 @@ static const struct gs_decon_soc_data gs201_decon_data = {
 	.floors_60hz = true,
 	.mif_devfreq = true,
 	.frames_on_change = true,
+	.afbc = true,
 };
 
 /*
@@ -512,7 +530,8 @@ struct gs_decon {
 	/* Capture only the black wake frame and the first plane after enable. */
 	enum { WAKE_IDLE, WAKE_BLACK, WAKE_NEXT, WAKE_PLANE, WAKE_LATCHED } wake;
 	dma_addr_t scanout;
-	u32 dma_format;
+	/* DPP0's format and AFBC bits of RDMA_IN_CTRL_0 */
+	u32 dma_ctrl;
 	u32 flip_mask;
 	struct gs_dqe dqe;
 	struct delayed_work flip_timeout;
@@ -528,6 +547,8 @@ struct gs_decon {
 	bool in_flight;
 	/* DSIM underruns, counted at frame done */
 	u64 underruns;
+	/* frames whose AFBC buffer DPP0 could not decode */
+	u64 afbc_errors;
 	/* a frame checksum is read at each frame done */
 	bool crc_on;
 	u64 flips;
@@ -577,6 +598,7 @@ static void gs_decon_dump(struct gs_decon *dc)
 		{ "RDMA_BASEADDR", true, RDMA_BASEADDR_Y8 },
 		{ "RDMA_BASEADDR*", true, RDMA_BASEADDR_Y8 + DMA_SHD_OFFSET },
 		{ "RDMA_STRIDE_1", true, RDMA_SRC_STRIDE_1 },
+		{ "RDMA_RECOVERY", true, RDMA_RECOVERY_CTRL },
 	};
 	int i;
 
@@ -901,6 +923,19 @@ static irqreturn_t gs_decon_fd_irq(int irq, void *data)
 
 		drm_crtc_add_crc_entry(&dc->crtc, true, dc->fd_seq, crcs);
 	}
+	if (dc->dma_ctrl & IDMA_AFBC_EN) {
+		u32 irq = readl(dc->dma + RDMA_IRQ) &
+			  (IDMA_FBC_ERR_IRQ | IDMA_RECOVERY_TRG_IRQ |
+			   IDMA_CONFIG_ERR_IRQ);
+
+		if (unlikely(irq)) {
+			writel(readl(dc->dma + RDMA_IRQ) & (irq | 0xffff),
+			       dc->dma + RDMA_IRQ);
+			dc->afbc_errors++;
+			dev_warn_ratelimited(dc->dev, "AFBC read: RDMA_IRQ 0x%08x\n",
+					     irq);
+		}
+	}
 	if (dc->dsim && gs_dsim_take_underrun(dc->dsim))
 		dc->underruns++;
 	if (dc->kms) {
@@ -1031,6 +1066,22 @@ static void gs_decon_flip_timeout(struct work_struct *work)
 	spin_unlock_irqrestore(&dc->lock, flags);
 }
 
+#define GS_DMA_CTRL_MASK	(IDMA_IMG_FORMAT | IDMA_AFBC_EN)
+
+/* RDMA_IN_CTRL_0's format and AFBC bits for a framebuffer */
+static u32 gs_decon_dma_ctrl(const struct drm_framebuffer *fb)
+{
+	u32 format = GS_DMA_XRGB8888;
+
+	if (gs_dqe_10bit(fb->format->format))
+		format = GS_DMA_BGRA1010102;
+	else if (fb->format->format == DRM_FORMAT_XBGR8888)
+		format = GS_DMA_XBGR8888;
+
+	return FIELD_PREP(IDMA_IMG_FORMAT, format) |
+	       (drm_is_afbc(fb->modifier) ? IDMA_AFBC_EN : 0);
+}
+
 /*
  * Asks DECON to take the staged registers (DPP0, and DQE with @color) at
  * the next frame start, and lets that frame go out. The caller holds
@@ -1054,19 +1105,26 @@ static void gs_decon_request_locked(struct gs_decon *dc, bool color)
 }
 
 static void gs_decon_set_scanout_locked(struct gs_decon *dc, dma_addr_t addr,
-					u32 pitch, bool ten, bool color)
+					u32 pitch, u32 ctrl, bool color)
 {
-	u32 format = ten ? GS_DMA_BGRA1010102 : GS_DMA_XRGB8888;
-
 	/* Switch format and address in the same shadow update. */
-	if (dc->dma_format != format) {
-		u32 ctrl = readl(dc->dma + RDMA_IN_CTRL_0);
+	if (dc->dma_ctrl != ctrl) {
+		u32 val = readl(dc->dma + RDMA_IN_CTRL_0);
+		u32 recovery = 0;
 
-		ctrl &= ~IDMA_IMG_FORMAT;
-		ctrl |= FIELD_PREP(IDMA_IMG_FORMAT, format);
-		writel(ctrl, dc->dma + RDMA_IN_CTRL_0);
-		dc->dma_format = format;
+		val &= ~GS_DMA_CTRL_MASK;
+		writel(val | ctrl, dc->dma + RDMA_IN_CTRL_0);
+		/* a millisecond, as Google's driver */
+		if (ctrl & IDMA_AFBC_EN)
+			recovery = IDMA_RECOVERY_EN |
+				   FIELD_PREP(IDMA_RECOVERY_NUM,
+					      READ_ONCE(disp_floor_khz[1]));
+		if (dc->soc->afbc)
+			writel(recovery, dc->dma + RDMA_RECOVERY_CTRL);
+		dc->dma_ctrl = ctrl;
 	}
+	if (ctrl & IDMA_AFBC_EN)
+		writel(lower_32_bits(addr), dc->dma + RDMA_BASEADDR_C8);
 
 	/* G4's source width includes row padding, in pixels, not bytes. */
 	if (dc->soc->padded_pitch)
@@ -1258,7 +1316,8 @@ static void gs_decon_park(struct gs_decon *dc)
 	mutex_lock(&dc->floor_lock);
 	gs_decon_apply_floors(dc, dc->hz);
 	spin_lock_irqsave(&dc->lock, flags);
-	gs_decon_set_scanout_locked(dc, dc->boot_fb.start, dc->pitch, false,
+	gs_decon_set_scanout_locked(dc, dc->boot_fb.start, dc->pitch,
+				    FIELD_PREP(IDMA_IMG_FORMAT, GS_DMA_XRGB8888),
 				    gs_dqe_update(&dc->dqe, NULL, false));
 	spin_unlock_irqrestore(&dc->lock, flags);
 	mutex_unlock(&dc->floor_lock);
@@ -1542,6 +1601,25 @@ static int gs_decon_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	}
 
+	/*
+	 * A header and a full payload for every block. The headers themselves
+	 * hold payload offsets that DPP0 follows, and only a DRM master can put
+	 * them here.
+	 */
+	if (drm_is_afbc(fb->modifier)) {
+		struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+		size_t blocks = DIV_ROUND_UP(fb->width, AFBC_BLOCK) *
+				DIV_ROUND_UP(fb->height, AFBC_BLOCK);
+		size_t size = blocks * (AFBC_HEADER_SIZE +
+					AFBC_BLOCK * AFBC_BLOCK * 4);
+
+		if (fb->offsets[0] || !obj || obj->size < size) {
+			drm_dbg_kms(plane->dev, "AFBC buffer under %zu bytes\n",
+				    size);
+			return -EINVAL;
+		}
+	}
+
 	/* DPP0 takes a 32-bit address and the DPU SysMMU is bypassed. */
 	addr = drm_fb_dma_get_gem_addr(fb, new, 0);
 	if (upper_32_bits(addr))
@@ -1567,7 +1645,8 @@ static void gs_decon_plane_atomic_update(struct drm_plane *plane,
 	spin_lock_irqsave(&dc->lock, flags);
 	color = gs_dqe_update(&dc->dqe, crtc_state, ten);
 	gs_decon_set_scanout_locked(dc, drm_fb_dma_get_gem_addr(new->fb, new, 0),
-				    new->fb->pitches[0], ten, color);
+				    new->fb->pitches[0],
+				    gs_decon_dma_ctrl(new->fb), color);
 	if (unlikely(dc->wake == WAKE_NEXT)) {
 		dc->wake = WAKE_PLANE;
 		gs_dsim_wake_event(dc->dsim, GS_WAKE_RATE, dc->hz);
@@ -1596,8 +1675,38 @@ static const struct drm_plane_funcs gs_decon_plane_funcs = {
 	DRM_GEM_SHADOW_PLANE_FUNCS,
 };
 
+/*
+ * DPP0 takes RGB AFBC with 16x16 blocks and without the colour transform: a
+ * YTR buffer gives decoder errors. The components are in memory order R, G, B,
+ * A, so only XBGR8888 names a compressed buffer.
+ */
+static const u64 gs_decon_modifiers[] = {
+	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+				AFBC_FORMAT_MOD_SPARSE),
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID
+};
+
+static bool gs_decon_format_mod_supported(struct drm_plane *plane, u32 format,
+					  u64 modifier)
+{
+	if (modifier == DRM_FORMAT_MOD_LINEAR)
+		return true;
+
+	return format == DRM_FORMAT_XBGR8888;
+}
+
+static const struct drm_plane_funcs gs_decon_afbc_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.format_mod_supported = gs_decon_format_mod_supported,
+	DRM_GEM_SHADOW_PLANE_FUNCS,
+};
+
 static const u32 gs_decon_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XBGR8888,
 	DRM_FORMAT_XRGB2101010,
 	DRM_FORMAT_ARGB2101010,
 };
@@ -2044,6 +2153,7 @@ static void gs_decon_release_pool(struct drm_device *drm, void *data)
 static int gs_decon_kms_init(struct gs_decon *dc)
 {
 	struct drm_device *drm = &dc->drm;
+	unsigned int num_formats = 1;
 	int ret;
 
 	ret = drmm_mode_config_init(drm);
@@ -2060,10 +2170,15 @@ static int gs_decon_kms_init(struct gs_decon *dc)
 				 &gs_decon_mode_config_funcs;
 	drm->mode_config.helper_private = &gs_decon_mode_config_helpers;
 
-	ret = drm_universal_plane_init(drm, &dc->plane, 1, &gs_decon_plane_funcs,
-				       gs_decon_formats,
-				       dc->dqe.mode == GS_DQE_10BIT ?
-				       ARRAY_SIZE(gs_decon_formats) : 1, NULL,
+	if (dc->dqe.mode == GS_DQE_10BIT)
+		num_formats = ARRAY_SIZE(gs_decon_formats);
+	else if (dc->soc->afbc)
+		num_formats = 2;
+	ret = drm_universal_plane_init(drm, &dc->plane, 1,
+				       dc->soc->afbc ? &gs_decon_afbc_plane_funcs :
+						       &gs_decon_plane_funcs,
+				       gs_decon_formats, num_formats,
+				       dc->soc->afbc ? gs_decon_modifiers : NULL,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
@@ -2129,7 +2244,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gs_decon *dc = dev_get_drvdata(dev);
 	u64 fs, fd, flips, timeouts, late, lat_sum, lat_n, underruns;
-	u64 te, arms, errors;
+	u64 te, arms, errors, afbc_errors;
 	bool vblank_on, te_vblank;
 	u32 lat_max;
 	unsigned long flags;
@@ -2147,6 +2262,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	lat_n = dc->flip_latency_n;
 	lat_max = dc->flip_latency_us_max;
 	underruns = dc->underruns;
+	afbc_errors = dc->afbc_errors;
 	spin_lock(&dc->trig_lock);
 	te = dc->te_count;
 	arms = dc->arms;
@@ -2173,10 +2289,13 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	return len + sysfs_emit_at(buf, len,
 				   "frames %u\nte_ok %d\nvblank_on %d\nte_vblank %d\n"
 				   "te_irqs %llu\narms %llu\nunderruns %llu\n"
-				   "decon_errors %llu\nfloors_hz %u\n",
+				   "decon_errors %llu\nfloors_hz %u\n"
+				   "afbc %d\nafbc_errors %llu\n",
 				   gs_decon_frames(dc), READ_ONCE(dc->te_ok),
 				   vblank_on, te_vblank, te, arms,
-				   underruns, errors, READ_ONCE(dc->floor_hz));
+				   underruns, errors, READ_ONCE(dc->floor_hz),
+				   !!(READ_ONCE(dc->dma_ctrl) & IDMA_AFBC_EN),
+				   afbc_errors);
 }
 static DEVICE_ATTR_RO(stats);
 
@@ -2458,7 +2577,7 @@ static int gs_decon_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -ENODEV,
 					     "DPP0 format %u is not 32-bit RGB\n",
 					     format);
-		dc->dma_format = format;
+		dc->dma_ctrl = FIELD_PREP(IDMA_IMG_FORMAT, format);
 
 		ret = gs_decon_get_dsim(dc);
 		if (ret)
