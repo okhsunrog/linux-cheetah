@@ -145,7 +145,6 @@ struct gs201_csis {
 	struct clk *cam_clk;		/* optional: ACPM CAM DVFS domain */
 	struct clk *int_clk;		/* optional: ACPM INT (bus) DVFS domain */
 	unsigned long cam_rate_old;
-	unsigned long int_rate_old;
 	u32 sc_con_saved[CSIS_SYSREG_SC_CON_NUM];
 	u32 ebuf_in_saved;
 	u32 link_sel_saved;
@@ -1036,6 +1035,21 @@ static void gs201_csis_dvfs_vote(struct gs201_csis *csis, struct clk *clk,
 	}
 }
 
+/*
+ * A floor on INT while the WDMA runs, 0 for none. Not a rate: the MIF
+ * devfreq sets that, and goes on doing so while the camera runs.
+ */
+static void gs201_csis_int_vote(struct gs201_csis *csis, unsigned int khz)
+{
+	int ret;
+
+	if (!csis->int_clk)
+		return;
+	ret = clk_set_min_rate(csis->int_clk, (unsigned long)khz * 1000);
+	if (ret)
+		dev_warn(csis->dev, "INT floor of %u kHz: %d\n", khz, ret);
+}
+
 /* A floor on the MIF devfreq while the WDMA runs (mif_khz) */
 static void gs201_csis_mif_vote(struct gs201_csis *csis)
 {
@@ -1647,7 +1661,7 @@ static int gs201_csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 		if (ret)
 			goto err_pipeline;
 
-		gs201_csis_dvfs_vote(csis, csis->int_clk, "INT", int_khz, &csis->int_rate_old);
+		gs201_csis_int_vote(csis, int_khz);
 		gs201_csis_mif_vote(csis);
 		if (!wdma_after_link)
 			gs201_csis_wdma_start(csis);
@@ -1662,7 +1676,7 @@ static int gs201_csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 err_wdma:
 	if (csis->dma_on) {
 		gs201_csis_wdma_stop(csis);
-		gs201_csis_dvfs_restore(csis->int_clk, &csis->int_rate_old);
+		gs201_csis_int_vote(csis, 0);
 		gs201_csis_mif_release(csis);
 		gs201_csis_unroute(csis);
 	}
@@ -1707,7 +1721,7 @@ static void gs201_csis_stop_streaming(struct vb2_queue *vq)
 	v4l2_subdev_disable_streams(&csis->sd, CSIS_PAD_SOURCE, BIT(0));
 	if (csis->dma_on) {
 		gs201_csis_wdma_stop(csis);
-		gs201_csis_dvfs_restore(csis->int_clk, &csis->int_rate_old);
+		gs201_csis_int_vote(csis, 0);
 		gs201_csis_mif_release(csis);
 		gs201_csis_unroute(csis);
 	}
