@@ -837,9 +837,9 @@
 	};
 
 	/*
-	 * Only the MIF levels tested on mainline: lower ones starve the
-	 * display at 60 Hz until it asks for bandwidth, higher ones need the
-	 * INT domain scaled with them.
+	 * Lower MIF levels starve the display at 60 Hz until it asks for
+	 * bandwidth. Those above 2028 MHz need the INT domain raised with
+	 * them, which the driver does.
 	 */
 	mif_opp_table: opp-table-mif {
 		compatible = "operating-points-v2";
@@ -859,13 +859,30 @@
 		opp-2028000000 {
 			opp-hz = /bits/ 64 <2028000000>;
 		};
+
+		opp-2288000000 {
+			opp-hz = /bits/ 64 <2288000000>;
+		};
+
+		opp-2535000000 {
+			opp-hz = /bits/ 64 <2535000000>;
+		};
+
+		opp-2730000000 {
+			opp-hz = /bits/ 64 <2730000000>;
+		};
+
+		opp-3172000000 {
+			opp-hz = /bits/ 64 <3172000000>;
+		};
 	};
 
 	mif: memory-controller {
 		compatible = "google,gs201-mif";
 		clocks = <&acpm_ipc GS201_CLK_ACPM_DVFS_MIF>,
-			 <&acpm_ipc GS201_CLK_ACPM_GPU>;
-		clock-names = "mif", "gpu";
+			 <&acpm_ipc GS201_CLK_ACPM_GPU>,
+			 <&acpm_ipc GS201_CLK_ACPM_DVFS_INT>;
+		clock-names = "mif", "gpu", "int";
 		operating-points-v2 = <&mif_opp_table>;
 		google,gpu = <&gpu>;
 		status = "disabled";
