@@ -23,6 +23,15 @@ struct panthor_devfreq {
 	/** @gov_data: Governor data. */
 	struct devfreq_simple_ondemand_data gov_data;
 
+	/**
+	 * @suspended: True while the GPU may be without power. Protected by the
+	 * devfreq lock, as is @update_pending.
+	 */
+	bool suspended;
+
+	/** @update_pending: True if a change was asked for while suspended. */
+	bool update_pending;
+
 	/** @busy_time: Busy time. */
 	ktime_t busy_time;
 
@@ -63,8 +72,20 @@ static void panthor_devfreq_update_utilization(struct panthor_devfreq *pdevfreq)
 static int panthor_devfreq_target(struct device *dev, unsigned long *freq,
 				  u32 flags)
 {
+	struct panthor_device *ptdev = dev_get_drvdata(dev);
+	struct panthor_devfreq *pdevfreq = ptdev->devfreq;
 	struct dev_pm_opp *opp;
 	int err;
+
+	/*
+	 * A limit (thermal, battery) can change at any time, but the clock
+	 * can be in the GPU's power domain: leave it for the resume.
+	 */
+	if (pdevfreq->suspended) {
+		pdevfreq->update_pending = true;
+		*freq = pdevfreq->devfreq->previous_freq;
+		return 0;
+	}
 
 	opp = devfreq_recommended_opp(dev, freq, flags);
 	if (IS_ERR(opp))
@@ -272,6 +293,14 @@ void panthor_devfreq_resume(struct panthor_device *ptdev)
 
 	panthor_devfreq_reset(pdevfreq);
 
+	mutex_lock(&pdevfreq->devfreq->lock);
+	pdevfreq->suspended = false;
+	if (pdevfreq->update_pending) {
+		pdevfreq->update_pending = false;
+		update_devfreq(pdevfreq->devfreq);
+	}
+	mutex_unlock(&pdevfreq->devfreq->lock);
+
 	drm_WARN_ON(&ptdev->base, devfreq_resume_device(pdevfreq->devfreq));
 }
 
@@ -283,6 +312,10 @@ void panthor_devfreq_suspend(struct panthor_device *ptdev)
 		return;
 
 	drm_WARN_ON(&ptdev->base, devfreq_suspend_device(pdevfreq->devfreq));
+
+	mutex_lock(&pdevfreq->devfreq->lock);
+	pdevfreq->suspended = true;
+	mutex_unlock(&pdevfreq->devfreq->lock);
 }
 
 void panthor_devfreq_record_busy(struct panthor_device *ptdev)
