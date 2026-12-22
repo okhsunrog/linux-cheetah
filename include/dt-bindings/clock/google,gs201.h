@@ -680,4 +680,12 @@
 #define CLK_GOUT_APM_APM_USI1_UART_PCLK			11
 #define CLK_GOUT_APM_CLK_APM_USI1_UART_CLK			12
 
+/* CMU_BO */
+#define CLK_MOUT_BO_NOC_USER					1
+#define CLK_DOUT_BO_NOCP					2
+
+/* CMU_MFC */
+#define CLK_MOUT_MFC_MFC_USER					1
+#define CLK_DOUT_MFC_NOCP					2
+
 #endif /* _DT_BINDINGS_CLOCK_GOOGLE_GS201_H */
