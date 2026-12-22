@@ -67,9 +67,11 @@ int gs201_gpu_init(struct gs201_sleep *s)
 	struct gs201_gpu *gpu;
 	int ret;
 
-	/* Stop here if a separate genpd provider owns the GPU. */
-	if (!np || !of_device_is_available(np) || of_property_present(np, "power-domains"))
+	if (!np || !of_device_is_available(np))
 		return -ENODEV;
+	/* genpd switches the GPU off, and clk-gs201-pd.c keeps the context. */
+	if (of_property_present(np, "power-domains"))
+		return 0;
 
 	gpu = devm_kzalloc(s->dev, sizeof(*gpu), GFP_KERNEL);
 	if (!gpu)
@@ -111,6 +113,13 @@ int gs201_gpu_save(struct gs201_sleep *s)
 	unsigned int top, cores, i;
 	int ret;
 
+	if (!gpu) {
+		ret = regmap_read(s->pmu, GS101_SUBBLK_STATUS(G3D_TOP), &top);
+		if (ret)
+			return ret;
+		return top & BIT(0) ? -EBUSY : 0;
+	}
+
 	gpu->saved_valid = false;
 	if (!gpu->dev->driver || strcmp(gpu->dev->driver->name, "panthor") ||
 	    (!pm_runtime_status_suspended(gpu->dev) && !gpu->dev->power.needs_force_resume))
@@ -148,6 +157,8 @@ int gs201_gpu_down(struct gs201_sleep *s)
 	struct gs201_gpu *gpu = s->gpu;
 	int ret;
 
+	if (!gpu)
+		return 0;
 	if (!gpu->saved_valid)
 		return -EINVAL;
 
@@ -182,7 +193,7 @@ int gs201_gpu_up(struct gs201_sleep *s)
 	unsigned int i;
 	int ret;
 
-	if (!gpu->saved_valid)
+	if (!gpu || !gpu->saved_valid)
 		return 0;
 	if (gpu->top_off) {
 		gs201_mark(s, 0x120);
