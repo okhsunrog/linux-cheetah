@@ -1118,14 +1118,13 @@
 };
 
 /*
- * GNSS: Broadcom BCM4775x on PERIC0 USI5 SPI (Google's spi5), 26 MHz, mode 3,
+ * GNSS: Broadcom BCM47765 on PERIC0 USI5 SPI (Google's spi5), 26 MHz, mode 3,
  * as on stock (spi5 node and bcm4775@0 in the stock device tree). Chip
- * select is driven as a GPIO, like the touchscreen's. The stock lhd/gpsd
- * daemons drive it through /dev/ttyBCM. Disabled until the gnss-test
- * overlay (GNSS-PLAN.md, G2).
+ * select is driven as a GPIO, like the touchscreen's.
  */
 &usi5 {
 	samsung,mode = <USI_MODE_SPI>;
+	status = "okay";
 };
 
 &spi5_bus {
@@ -1142,22 +1141,22 @@
 	pinctrl-0 = <&spi5_bus &spi5_cs_gpio>;
 	cs-gpios = <&gpp10 3 GPIO_ACTIVE_LOW>;
 	num-cs = <1>;
+	status = "okay";
 
 	gnss@0 {
-		compatible = "brcm,bcm4775-gnss";
+		compatible = "brcm,bcm47765";
 		reg = <0>;
 		spi-max-frequency = <26000000>;
 		spi-cpol;
 		spi-cpha;
 		interrupts-extended = <&gpa6 4 IRQ_TYPE_LEVEL_HIGH>;
-		/* Raw levels: lhd writes 1 to the nstandby attribute to run it */
-		nstandby-gpios = <&gph2 3 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&gph2 3 GPIO_ACTIVE_HIGH>;
 		mcu-req-gpios = <&gpp4 3 GPIO_ACTIVE_HIGH>;
 		mcu-resp-gpios = <&gph2 2 GPIO_ACTIVE_HIGH>;
 		host-req-gpios = <&gpa6 4 GPIO_ACTIVE_HIGH>;
-		vddcore-supply = <&ldo9s>;
-		vddrf-supply = <&ldo10s>;
-		vddaux-supply = <&ldo11s>;
+		vdd-supply = <&ldo9s>;
+		vdd-rf-supply = <&ldo10s>;
+		vdd-aux-supply = <&ldo11s>;
 		pinctrl-0 = <&gnss_nstandby &gnss_mcu_resp &gnss_mcu_req
 			     &gnss_host_req>;
 		pinctrl-names = "default";
