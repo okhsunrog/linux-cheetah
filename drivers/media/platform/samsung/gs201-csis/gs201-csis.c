@@ -31,6 +31,7 @@
 #include <linux/interrupt.h>
 #include <linux/of.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_runtime.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/log2.h>
@@ -142,6 +143,8 @@ struct gs201_csis {
 	void __iomem *wdma;
 	void __iomem *ebuf_regs;	/* optional, shared */
 	struct phy *phy;
+	int link_irq;
+	int wdma_irq;
 	struct clk *cam_clk;		/* optional: ACPM CAM DVFS domain */
 	struct clk *int_clk;		/* optional: ACPM INT (bus) DVFS domain */
 	unsigned long cam_rate_old;
@@ -1635,6 +1638,14 @@ static void gs201_csis_return_all(struct gs201_csis *csis,
 	spin_unlock_irqrestore(&csis->slock, flags);
 }
 
+/* The interrupt handlers read registers: none may run without power. */
+static void gs201_csis_power_put(struct gs201_csis *csis)
+{
+	synchronize_irq(csis->link_irq);
+	synchronize_irq(csis->wdma_irq);
+	pm_runtime_put(csis->dev);
+}
+
 static int gs201_csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct gs201_csis *csis = vb2_get_drv_priv(vq);
@@ -1644,6 +1655,11 @@ static int gs201_csis_start_streaming(struct vb2_queue *vq, unsigned int count)
 	ret = gs201_csis_claim(csis);
 	if (ret)
 		goto err_return;
+
+	/* The CSIS power domain, off between streams */
+	ret = pm_runtime_resume_and_get(csis->dev);
+	if (ret)
+		goto err_owner;
 
 	ret = video_device_pipeline_alloc_start(&csis->vdev);
 	if (ret)
@@ -1686,6 +1702,8 @@ err_wdma:
 err_pipeline:
 	video_device_pipeline_stop(&csis->vdev);
 err_release:
+	gs201_csis_power_put(csis);
+err_owner:
 	gs201_csis_release(csis);
 err_return:
 	gs201_csis_return_all(csis, VB2_BUF_STATE_QUEUED);
@@ -1742,6 +1760,7 @@ static void gs201_csis_stop_streaming(struct vb2_queue *vq)
 		dev_info(csis->dev, "WDMA debug at stop: frames 0x%08x, lines/data 0x%08x\n",
 			 readl(csis->dma + CSIS_DMA_CMN_DBG_VCNT(csis->ctx_id)),
 			 readl(csis->dma + CSIS_DMA_CMN_DBG_HDCNT(csis->ctx_id)));
+	gs201_csis_power_put(csis);
 	if (wdma_late || wdma_recover)
 		dev_info(csis->dev, "WDMA started at link frame end %u, %u restarts\n",
 			 csis->stats.wdma_started_at, csis->stats.wdma_restarts);
@@ -2199,6 +2218,7 @@ static int gs201_csis_probe(struct platform_device *pdev)
 		ret = irq;
 		goto err_mem;
 	}
+	csis->link_irq = irq;
 	ret = devm_request_irq(dev, irq, gs201_csis_link_irq, 0,
 			       dev_name(dev), csis);
 	if (ret)
@@ -2209,6 +2229,7 @@ static int gs201_csis_probe(struct platform_device *pdev)
 		ret = irq;
 		goto err_mem;
 	}
+	csis->wdma_irq = irq;
 	ret = devm_request_irq(dev, irq, gs201_csis_wdma_irq, IRQF_SHARED,
 			       dev_name(dev), csis);
 	if (ret)
@@ -2218,6 +2239,10 @@ static int gs201_csis_probe(struct platform_device *pdev)
 	csis->pix.width = CSIS_DEF_WIDTH;
 	csis->pix.height = CSIS_DEF_HEIGHT;
 	gs201_csis_fill_pix(&csis->pix, csis->fmt);
+
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		goto err_mem;
 
 	ret = gs201_csis_register(csis);
 	if (ret)
