@@ -971,7 +971,7 @@ static void s5kgn1_lens_put(struct s5kgn1 *s)
 {
 	if (!s->lens)
 		return;
-	pm_runtime_put(s->lens);
+	pm_runtime_put_autosuspend(s->lens);
 	put_device(s->lens);
 	s->lens = NULL;
 }

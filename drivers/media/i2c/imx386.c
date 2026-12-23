@@ -171,6 +171,7 @@ struct imx386 {
 	struct imx386_mode modes[IMX386_MAX_MODES];
 	unsigned int num_modes;
 	const struct imx386_mode *mode;
+	struct device *lens;		/* lens-focus device powered while streaming */
 	struct v4l2_rect native;	/* the pixel array the modes read from */
 	s64 link_freqs[IMX386_MAX_MODES];
 	unsigned int num_link_freqs;
@@ -684,6 +685,46 @@ static int imx386_write_table(struct imx386 *s, const struct imx386_reg *regs,
 	return ret;
 }
 
+/*
+ * The focus actuator (lens-focus) is powered while the sensor streams. Best
+ * effort: a lens that doesn't come up doesn't stop the stream.
+ */
+static void imx386_lens_get(struct imx386 *s)
+{
+	struct device_node *np;
+	struct i2c_client *client;
+	int ret;
+
+	np = of_parse_phandle(s->dev->of_node, "lens-focus", 0);
+	if (!np)
+		return;
+	client = of_find_i2c_device_by_node(np);
+	of_node_put(np);
+	if (!client)
+		return;
+	if (!client->dev.driver) {
+		put_device(&client->dev);
+		return;
+	}
+	ret = pm_runtime_resume_and_get(&client->dev);
+	if (ret) {
+		dev_warn(s->dev, "lens %s didn't power up: %d\n",
+			 dev_name(&client->dev), ret);
+		put_device(&client->dev);
+		return;
+	}
+	s->lens = &client->dev;
+}
+
+static void imx386_lens_put(struct imx386 *s)
+{
+	if (!s->lens)
+		return;
+	pm_runtime_put_autosuspend(s->lens);
+	put_device(s->lens);
+	s->lens = NULL;
+}
+
 static int imx386_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -703,9 +744,12 @@ static int imx386_enable_streams(struct v4l2_subdev *sd,
 	if (!ret)
 		ret = __v4l2_ctrl_handler_setup(&s->ctrls);
 	if (!ret)
+		imx386_lens_get(s);
+	if (!ret)
 		ret = cci_write(s->regmap, IMX386_REG_MODE_SELECT,
 				IMX386_MODE_STREAMING, NULL);
 	if (ret) {
+		imx386_lens_put(s);
 		pm_runtime_put(s->dev);
 		return ret;
 	}
@@ -745,6 +789,7 @@ static int imx386_disable_streams(struct v4l2_subdev *sd,
 	cci_read(s->regmap, IMX386_REG_FRAME_COUNT, &fc, NULL);
 	dev_info(s->dev, "stopping: frame_count %llu\n", fc);
 	cci_write(s->regmap, IMX386_REG_MODE_SELECT, IMX386_MODE_STANDBY, NULL);
+	imx386_lens_put(s);
 	pm_runtime_put(s->dev);
 
 	return 0;
