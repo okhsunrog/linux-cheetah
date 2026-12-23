@@ -754,28 +754,6 @@ static int imx386_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 	}
 
-	/*
-	 * Bring-up: is the sensor really streaming (CCS frame_count), and did
-	 * the controls reach it after the mode list?
-	 */
-	{
-		u64 mode = 0, fc0 = 0, fc1 = 0, fll = 0, exp = 0, again = 0;
-		u64 dgain = 0, tp = 0;
-
-		cci_read(s->regmap, IMX386_REG_MODE_SELECT, &mode, NULL);
-		cci_read(s->regmap, IMX386_REG_FRAME_COUNT, &fc0, NULL);
-		msleep(100);
-		cci_read(s->regmap, IMX386_REG_FRAME_COUNT, &fc1, NULL);
-		cci_read(s->regmap, IMX386_REG_FRAME_LENGTH, &fll, NULL);
-		cci_read(s->regmap, IMX386_REG_EXPOSURE, &exp, NULL);
-		cci_read(s->regmap, IMX386_REG_ANALOG_GAIN, &again, NULL);
-		cci_read(s->regmap, IMX386_REG_DIGITAL_GAIN_GR, &dgain, NULL);
-		cci_read(s->regmap, IMX386_REG_TEST_PATTERN, &tp, NULL);
-		dev_info(s->dev, "streaming %ux%u: mode_select %llu, frame_count %llu -> %llu in 100 ms, mclk %lu Hz; frame_length %llu, exposure %llu, analogue gain %llu, digital gain 0x%llx, test pattern %llu\n",
-			 s->mode->width, s->mode->height, mode, fc0, fc1,
-			 clk_get_rate(s->mclk), fll, exp, again, dgain, tp);
-	}
-
 	return 0;
 }
 
