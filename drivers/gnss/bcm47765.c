@@ -64,6 +64,7 @@ struct bcm47765_data {
 	struct spi_device *spi;
 	struct gnss_device *gdev;
 
+	struct regulator_bulk_data supplies[ARRAY_SIZE(bcm47765_supplies)];
 	struct gpio_desc *enable_gpio;
 	struct gpio_desc *host_req_gpio;
 	struct gpio_desc *mcu_req_gpio;
@@ -265,9 +266,16 @@ out_unlock:
 static int bcm47765_open(struct gnss_device *gdev)
 {
 	struct bcm47765_data *data = gnss_get_drvdata(gdev);
+	int ret;
 
-	/* Every open starts the receiver from reset. */
-	gpiod_set_value_cansleep(data->enable_gpio, 0);
+	/*
+	 * Every open starts the receiver from reset: standby keeps neither its
+	 * firmware nor what it knows about satellites, so there is nothing to
+	 * keep the supplies on for.
+	 */
+	ret = regulator_bulk_enable(ARRAY_SIZE(data->supplies), data->supplies);
+	if (ret)
+		return ret;
 	msleep(BCM_STANDBY_MS);
 	gpiod_set_value_cansleep(data->enable_gpio, 1);
 	msleep(BCM_STANDBY_MS);
@@ -294,6 +302,7 @@ static void bcm47765_close(struct gnss_device *gdev)
 
 	gpiod_set_value_cansleep(data->mcu_req_gpio, 0);
 	gpiod_set_value_cansleep(data->enable_gpio, 0);
+	regulator_bulk_disable(ARRAY_SIZE(data->supplies), data->supplies);
 }
 
 static const struct gnss_operations bcm47765_gnss_ops = {
@@ -307,7 +316,7 @@ static int bcm47765_probe(struct spi_device *spi)
 	struct device *dev = &spi->dev;
 	struct bcm47765_data *data;
 	struct gnss_device *gdev;
-	int ret;
+	int i, ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -342,14 +351,12 @@ static int bcm47765_probe(struct spi_device *spi)
 		return dev_err_probe(dev, PTR_ERR(data->mcu_resp_gpio),
 				     "failed to get mcu-resp GPIO\n");
 
-	/*
-	 * The supplies stay on while the driver is bound; standby keeps the
-	 * receiver idle while nobody has it open.
-	 */
-	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(bcm47765_supplies),
-					     bcm47765_supplies);
+	for (i = 0; i < ARRAY_SIZE(bcm47765_supplies); i++)
+		data->supplies[i].supply = bcm47765_supplies[i];
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(data->supplies),
+				      data->supplies);
 	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable supplies\n");
+		return dev_err_probe(dev, ret, "failed to get supplies\n");
 
 	if (spi->irq <= 0)
 		return dev_err_probe(dev, -EINVAL, "no host-req interrupt\n");
