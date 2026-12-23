@@ -4,8 +4,8 @@
  *
  * The CS40L26 is a Halo Core DSP with a boosted class-D amplifier for linear
  * resonant actuators. Its ROM firmware boots out of reset; this driver kills
- * the core, loads the RAM firmware (cs40l26.wmfw) and the wavetable
- * (cs40l26.bin) through cs_dsp, applies the board's boost limits and then
+ * the core, loads the RAM firmware (cs40l26.wmfw), the wavetable (cs40l26.bin)
+ * and its tuning files through cs_dsp, applies the board's boost limits and then
  * plays force-feedback effects: FF_RUMBLE and FF_SINE through the firmware's
  * buzz generator, FF_CUSTOM as a waveform of the wavetable or of the ROM. The
  * firmware ends an effect by itself. The device plays one at a time: a new
@@ -172,6 +172,13 @@
 
 #define CS40L26_FW_NAME			"cs40l26.wmfw"
 #define CS40L26_WT_NAME			"cs40l26.bin"
+#define CS40L26_SVC_NAME		"cs40l26-svc.bin"
+#define CS40L26_DVL_NAME		"cs40l26-dvl.bin"
+
+/* Optional: the wavetable, and the tuning of the closed loop and of the voltage limiter */
+static const char * const cs40l26_coeff_names[] = {
+	CS40L26_WT_NAME, CS40L26_SVC_NAME, CS40L26_DVL_NAME,
+};
 
 static unsigned int max_buzz_ms = 10000;
 module_param(max_buzz_ms, uint, 0644);
@@ -701,25 +708,30 @@ static const struct cs_dsp_client_ops cs40l26_client_ops = {
 
 static int cs40l26_dsp_load(struct cs40l26 *cs40l26)
 {
-	const struct firmware *wmfw, *bin = NULL;
+	struct cs_dsp_coeff_desc coeffs[ARRAY_SIZE(cs40l26_coeff_names)] = {};
 	struct cs_dsp *dsp = &cs40l26->dsp;
-	int ret;
+	const struct firmware *wmfw;
+	int i, ret;
 
 	ret = request_firmware(&wmfw, CS40L26_FW_NAME, cs40l26->dev);
 	if (ret)
 		return dev_err_probe(cs40l26->dev, ret, "No %s\n", CS40L26_FW_NAME);
 
-	/* The wavetable is optional: the buzz generator doesn't need it */
-	if (firmware_request_nowarn(&bin, CS40L26_WT_NAME, cs40l26->dev))
-		dev_info(cs40l26->dev, "No %s, continuing without RAM waveforms\n",
-			 CS40L26_WT_NAME);
+	for (i = 0; i < ARRAY_SIZE(coeffs); i++) {
+		coeffs[i].coeff_filename = cs40l26_coeff_names[i];
+		/* cs_dsp skips an entry without a file */
+		if (firmware_request_nowarn(&coeffs[i].coeff_firmware,
+					    coeffs[i].coeff_filename, cs40l26->dev))
+			dev_info(cs40l26->dev, "No %s, continuing without it\n",
+				 coeffs[i].coeff_filename);
+	}
 
 	ret = cs40l26_rom_prepare(cs40l26);
 	if (ret)
 		goto out;
 
-	ret = cs_dsp_power_up(dsp, wmfw, CS40L26_FW_NAME, bin, CS40L26_WT_NAME,
-			      "cs40l26");
+	ret = cs_dsp_power_up_multiple(dsp, wmfw, CS40L26_FW_NAME, coeffs, ARRAY_SIZE(coeffs),
+				       "cs40l26");
 	if (ret) {
 		dev_err(cs40l26->dev, "Failed to load firmware: %d\n", ret);
 		goto out;
@@ -736,7 +748,8 @@ static int cs40l26_dsp_load(struct cs40l26 *cs40l26)
 		 (dsp->fw_id_version >> 16) & 0xff, (dsp->fw_id_version >> 8) & 0xff,
 		 dsp->fw_id_version & 0xff, cs40l26->num_waves);
 out:
-	release_firmware(bin);
+	for (i = 0; i < ARRAY_SIZE(coeffs); i++)
+		release_firmware(coeffs[i].coeff_firmware);
 	release_firmware(wmfw);
 
 	return ret;
@@ -1322,3 +1335,5 @@ MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("FW_CS_DSP");
 MODULE_FIRMWARE(CS40L26_FW_NAME);
 MODULE_FIRMWARE(CS40L26_WT_NAME);
+MODULE_FIRMWARE(CS40L26_SVC_NAME);
+MODULE_FIRMWARE(CS40L26_DVL_NAME);
