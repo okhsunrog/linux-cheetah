@@ -867,6 +867,8 @@
 		pinctrl-names = "default";
 		cirrus,boost-peak-microamp = <2500000>;
 		cirrus,boost-ctl-microvolt = <11000000>;
+		/* stock asks for 3.0 V, which the register rounds down to this */
+		cirrus,vpbr-threshold-microvolt = <2961000>;
 		cirrus,lra-f0-hz = <145>;
 		cirrus,lra-redc-micro-ohms = <13000000>;
 	};
