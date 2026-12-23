@@ -6,15 +6,22 @@
  * resonant actuators. Its ROM firmware boots out of reset; this driver kills
  * the core, loads the RAM firmware (cs40l26.wmfw) and the wavetable
  * (cs40l26.bin) through cs_dsp, applies the board's boost limits and then
- * plays force-feedback effects, FF_RUMBLE and FF_SINE, through the firmware's
- * buzz generator. The firmware ends an effect by itself. The device plays one
- * at a time: a new effect takes the place of the one that is playing.
+ * plays force-feedback effects: FF_RUMBLE and FF_SINE through the firmware's
+ * buzz generator, FF_CUSTOM as a waveform of the wavetable or of the ROM. The
+ * firmware ends an effect by itself. The device plays one at a time: a new
+ * effect takes the place of the one that is playing.
+ *
+ * FF_CUSTOM takes two words of custom data, the bank (0: wavetable, 1: ROM)
+ * and the index of the waveform, as the CS40L50 driver and Cirrus Logic's own
+ * driver for this part do. The magnitude scales the waveform, with 0 as full
+ * scale too, because those drivers ignore it. A length of 0 plays the
+ * waveform to its end; to repeat it, it needs a length.
  *
  * The sequence and register layout follow Cirrus Logic's GPL driver for this
  * part as shipped in Google's Pixel kernels (google-modules/amplifiers/cs40l26).
  * Not supported yet: hibernation (the DSP is kept out of hibernate while the
  * driver is bound), the IRQ (mailbox writes are polled; amplifier errors are
- * not released), RAM/OWT waveforms, VBST brownout prevention and calibration.
+ * not released), OWT waveforms, VBST brownout prevention and calibration.
  */
 
 #include <linux/bitfield.h>
@@ -36,6 +43,7 @@
 #include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
 /* Control port registers */
@@ -121,6 +129,9 @@
 #define CS40L26_MBOX_PREVENT_HIBER	0x02000003
 #define CS40L26_MBOX_STOP_PLAYBACK	0x05000000
 #define CS40L26_BUZZGEN_INDEX		0x01800081	/* BUZZ_EFFECTS2 */
+#define CS40L26_RAM_INDEX		0x01000000	/* first waveform of the bank */
+#define CS40L26_ROM_INDEX		0x01800000
+#define CS40L26_NUM_ROM_WAVES		39
 
 /* Firmware algorithms (ROM IDs; RAM builds differ above bit 15) */
 #define CS40L26_ALGO_ID_MASK		GENMASK(15, 0)
@@ -166,6 +177,11 @@ static unsigned int max_buzz_ms = 10000;
 module_param(max_buzz_ms, uint, 0644);
 MODULE_PARM_DESC(max_buzz_ms, "Upper limit for one effect, in ms; the firmware stops it there");
 
+enum cs40l26_bank {
+	CS40L26_BANK_RAM,
+	CS40L26_BANK_ROM,
+};
+
 enum cs40l26_wseqs {
 	CS40L26_PSEQ,
 	CS40L26_NUM_WSEQS,
@@ -173,6 +189,7 @@ enum cs40l26_wseqs {
 
 enum cs40l26_play_ctl {
 	CS40L26_CTL_BUZZ_DURATION,
+	CS40L26_CTL_TIMEOUT,
 	CS40L26_CTL_ATTENUATION,
 	CS40L26_NUM_PLAY_CTLS,
 };
@@ -182,6 +199,7 @@ static const struct {
 	unsigned int alg;
 } cs40l26_play_ctls[CS40L26_NUM_PLAY_CTLS] = {
 	[CS40L26_CTL_BUZZ_DURATION] = { "BUZZ_EFFECTS2_BUZZ_DURATION", CS40L26_BUZZGEN_ALGO },
+	[CS40L26_CTL_TIMEOUT] = { "TIMEOUT_MS", CS40L26_VIBEGEN_ALGO },
 	[CS40L26_CTL_ATTENUATION] = { "SOURCE_ATTENUATION", CS40L26_EXT_ALGO },
 };
 
@@ -193,7 +211,7 @@ struct cs40l26_ctl {
 struct cs40l26_effect {
 	u32 trigger;			/* mailbox command, 0 if the slot is free */
 	u16 magnitude;			/* 0xffff is full scale */
-	u16 length;			/* ms, 0: until stopped */
+	u16 length;			/* ms, 0: until stopped, or the whole waveform */
 	u16 delay;			/* ms */
 	struct ff_envelope envelope;
 };
@@ -212,6 +230,7 @@ struct cs40l26 {
 	struct cs40l26_ctl ctls[CS40L26_NUM_PLAY_CTLS];
 	ktime_t started;		/* the effect that is playing */
 	ktime_t busy_until;		/* the firmware has ended it by then */
+	u32 playing;			/* its trigger */
 	bool stop_needed;
 
 	spinlock_t play_lock;		/* requests: the fields below */
@@ -229,6 +248,7 @@ struct cs40l26 {
 	u32 f0_hz;
 	u32 redc_uohm;
 	u32 vpbr_uv;
+	u32 num_waves;			/* in the wavetable */
 };
 
 static const struct regmap_config cs40l26_regmap = {
@@ -637,7 +657,7 @@ static int cs40l26_dsp_post_run(struct cs_dsp *dsp)
 	/*
 	 * The actuator only moves near its resonance, so the buzz has a fixed
 	 * frequency. Its level is fixed too: the firmware reads it only at the
-	 * start, while SOURCE_ATTENUATION works at any time.
+	 * start, while SOURCE_ATTENUATION works at any time and for waveforms.
 	 */
 	val = clamp(cs40l26->f0_hz ?: 145, CS40L26_BUZZ_FREQ_MIN, CS40L26_BUZZ_FREQ_MAX);
 	ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_FREQ", CS40L26_BUZZGEN_ALGO, val);
@@ -671,7 +691,8 @@ static int cs40l26_dsp_post_run(struct cs_dsp *dsp)
 			return ret;
 	}
 
-	return cs40l26_ctl_write(cs40l26, "TIMEOUT_MS", CS40L26_VIBEGEN_ALGO, 0);
+	return cs40l26_ctl_read(cs40l26, "NUM_OF_WAVES", CS40L26_VIBEGEN_ALGO,
+				&cs40l26->num_waves);
 }
 
 static const struct cs_dsp_client_ops cs40l26_client_ops = {
@@ -711,9 +732,9 @@ static int cs40l26_dsp_load(struct cs40l26 *cs40l26)
 		goto out;
 	}
 
-	dev_info(cs40l26->dev, "Firmware %#x rev %u.%u.%u running\n", dsp->fw_id,
+	dev_info(cs40l26->dev, "Firmware %#x rev %u.%u.%u running, %u waveforms\n", dsp->fw_id,
 		 (dsp->fw_id_version >> 16) & 0xff, (dsp->fw_id_version >> 8) & 0xff,
-		 dsp->fw_id_version & 0xff);
+		 dsp->fw_id_version & 0xff, cs40l26->num_waves);
 out:
 	release_firmware(bin);
 	release_firmware(wmfw);
@@ -799,18 +820,33 @@ static int cs40l26_set_level(struct cs40l26 *cs40l26, u32 magnitude)
 static int cs40l26_start(struct cs40l26 *cs40l26, const struct cs40l26_effect *effect,
 			 unsigned int length)
 {
+	bool buzz = effect->trigger == CS40L26_BUZZGEN_INDEX;
 	u32 magnitude = cs40l26_envelope(effect, 0, length);
 	int ret;
 
+	/*
+	 * The buzz generator starts over by itself. Everything else would be
+	 * mixed, or go on after the new effect.
+	 */
+	if (!buzz || cs40l26->playing != CS40L26_BUZZGEN_INDEX) {
+		ret = cs40l26_stop_locked(cs40l26);
+		if (ret)
+			return ret;
+	}
+
 	ret = cs40l26_set_level(cs40l26, magnitude);
-	if (!ret)
+	if (!ret && buzz)
 		ret = cs40l26_play_ctl_write(cs40l26, CS40L26_CTL_BUZZ_DURATION,
 					     DIV_ROUND_UP(length, CS40L26_BUZZ_DURATION_UNIT_MS));
+	/* The limit for every source: a waveform can be endless */
+	if (!ret)
+		ret = cs40l26_play_ctl_write(cs40l26, CS40L26_CTL_TIMEOUT, length);
 	if (ret)
 		return ret;
 
 	/* A timeout can mean that playback started but its ACK was lost. */
 	cs40l26->stop_needed = true;
+	cs40l26->playing = effect->trigger;
 	cs40l26->busy_until = ktime_add_ms(ktime_get(), length + CS40L26_PLAY_MARGIN_MS);
 
 	return cs40l26_mbox_write(cs40l26, effect->trigger);
@@ -922,6 +958,39 @@ static int cs40l26_playback(struct input_dev *input, int id, int count)
 	return 0;
 }
 
+static int cs40l26_upload_custom(struct cs40l26 *cs40l26, const struct ff_periodic_effect *wave,
+				 struct cs40l26_effect *new)
+{
+	u32 num, index;
+	s16 data[2];
+
+	if (wave->custom_len != ARRAY_SIZE(data))
+		return -EINVAL;
+	if (copy_from_user(data, wave->custom_data, sizeof(data)))
+		return -EFAULT;
+
+	index = (u16)data[1];
+	switch (data[0]) {
+	case CS40L26_BANK_RAM:
+		num = cs40l26->num_waves;
+		new->trigger = CS40L26_RAM_INDEX + index;
+		break;
+	case CS40L26_BANK_ROM:
+		num = CS40L26_NUM_ROM_WAVES;
+		new->trigger = CS40L26_ROM_INDEX + index;
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (index >= num)
+		return -EINVAL;
+
+	if (!new->magnitude)
+		new->magnitude = U16_MAX;
+
+	return 0;
+}
+
 static int cs40l26_upload(struct input_dev *input, struct ff_effect *effect,
 			  struct ff_effect *old)
 {
@@ -931,6 +1000,7 @@ static int cs40l26_upload(struct input_dev *input, struct ff_effect *effect,
 		.length = effect->replay.length,
 		.delay = effect->replay.delay,
 	};
+	int ret;
 
 	switch (effect->type) {
 	case FF_RUMBLE:
@@ -938,10 +1008,15 @@ static int cs40l26_upload(struct input_dev *input, struct ff_effect *effect,
 				    effect->u.rumble.weak_magnitude);
 		break;
 	case FF_PERIODIC:
-		if (effect->u.periodic.waveform != FF_SINE)
-			return -EINVAL;
 		new.magnitude = min(abs(effect->u.periodic.magnitude), 0x7fff) * 2;
 		new.envelope = effect->u.periodic.envelope;
+		if (effect->u.periodic.waveform == FF_CUSTOM) {
+			ret = cs40l26_upload_custom(cs40l26, &effect->u.periodic, &new);
+			if (ret)
+				return ret;
+		} else if (effect->u.periodic.waveform != FF_SINE) {
+			return -EINVAL;
+		}
 		break;
 	default:
 		return -EINVAL;
@@ -1059,6 +1134,7 @@ static int cs40l26_input_init(struct cs40l26 *cs40l26)
 	input_set_capability(input, EV_FF, FF_RUMBLE);
 	input_set_capability(input, EV_FF, FF_PERIODIC);
 	input_set_capability(input, EV_FF, FF_SINE);
+	input_set_capability(input, EV_FF, FF_CUSTOM);
 	input_set_capability(input, EV_FF, FF_GAIN);
 
 	ret = input_ff_create(input, CS40L26_MAX_EFFECTS);
