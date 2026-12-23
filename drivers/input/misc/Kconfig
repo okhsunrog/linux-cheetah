@@ -163,7 +163,6 @@ config INPUT_CS40L26_VIBRA
 	depends on I2C
 	select REGMAP_I2C
 	select FW_CS_DSP
-	select INPUT_FF_MEMLESS
 	help
 	  Say Y here to enable force-feedback (rumble) support for the
 	  Cirrus Logic CS40L26 boosted haptic driver, as used in Google

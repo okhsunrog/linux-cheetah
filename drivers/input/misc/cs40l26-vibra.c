@@ -6,17 +6,19 @@
  * resonant actuators. Its ROM firmware boots out of reset; this driver kills
  * the core, loads the RAM firmware (cs40l26.wmfw) and the wavetable
  * (cs40l26.bin) through cs_dsp, applies the board's boost limits and then
- * plays vibration through the firmware's buzz generator, driven by the
- * memoryless force-feedback layer (FF_RUMBLE and FF_PERIODIC).
+ * plays force-feedback effects, FF_RUMBLE and FF_SINE, through the firmware's
+ * buzz generator. The firmware ends an effect by itself. The device plays one
+ * at a time: a new effect takes the place of the one that is playing.
  *
  * The sequence and register layout follow Cirrus Logic's GPL driver for this
  * part as shipped in Google's Pixel kernels (google-modules/amplifiers/cs40l26).
  * Not supported yet: hibernation (the DSP is kept out of hibernate while the
  * driver is bound), the IRQ (mailbox writes are polled; amplifier errors are
- * not released), RAM/OWT waveforms, gain, VBST brownout prevention and calibration.
+ * not released), RAM/OWT waveforms, VBST brownout prevention and calibration.
  */
 
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/firmware/cirrus/cs_dsp.h>
@@ -24,7 +26,10 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/int_log.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -122,6 +127,7 @@
 #define CS40L26_BUZZGEN_ALGO		0x1f202
 #define CS40L26_PM_ALGO			0x1f206
 #define CS40L26_VIBEGEN_ALGO		0x100bd
+#define CS40L26_EXT_ALGO		0x4013c
 
 #define CS40L26_DSP_STATE_SHUTDOWN	1
 #define CS40L26_DSP_STATE_STANDBY	2
@@ -134,6 +140,7 @@
 #define CS40L26_BST_SETTLE_US		10000
 #define CS40L26_POLL_US			1000
 #define CS40L26_MBOX_TRIES		10
+#define CS40L26_MBOX_ACK_POLL_US	200
 #define CS40L26_STATE_TIMEOUT_US	1000000
 
 /* Buzz generator */
@@ -142,16 +149,53 @@
 #define CS40L26_BUZZ_LEVEL_MAX		0xff
 #define CS40L26_BUZZ_DURATION_UNIT_MS	4
 
+/* SOURCE_ATTENUATION, in steps of 0.25 dB */
+#define CS40L26_ATTEN_PER_DECADE	80
+#define CS40L26_ATTEN_MUTE		400
+
+/* Playback */
+#define CS40L26_MAX_EFFECTS		32
+#define CS40L26_ENVELOPE_STEP_MS	20
+#define CS40L26_PLAY_MARGIN_MS		100
+#define CS40L26_CTL_UNKNOWN		U32_MAX		/* controls have 24 bits */
+
 #define CS40L26_FW_NAME			"cs40l26.wmfw"
 #define CS40L26_WT_NAME			"cs40l26.bin"
 
 static unsigned int max_buzz_ms = 10000;
 module_param(max_buzz_ms, uint, 0644);
-MODULE_PARM_DESC(max_buzz_ms, "Upper limit for one buzz, in ms; the firmware stops it there");
+MODULE_PARM_DESC(max_buzz_ms, "Upper limit for one effect, in ms; the firmware stops it there");
 
 enum cs40l26_wseqs {
 	CS40L26_PSEQ,
 	CS40L26_NUM_WSEQS,
+};
+
+enum cs40l26_play_ctl {
+	CS40L26_CTL_BUZZ_DURATION,
+	CS40L26_CTL_ATTENUATION,
+	CS40L26_NUM_PLAY_CTLS,
+};
+
+static const struct {
+	const char *name;
+	unsigned int alg;
+} cs40l26_play_ctls[CS40L26_NUM_PLAY_CTLS] = {
+	[CS40L26_CTL_BUZZ_DURATION] = { "BUZZ_EFFECTS2_BUZZ_DURATION", CS40L26_BUZZGEN_ALGO },
+	[CS40L26_CTL_ATTENUATION] = { "SOURCE_ATTENUATION", CS40L26_EXT_ALGO },
+};
+
+struct cs40l26_ctl {
+	u32 reg;
+	u32 val;			/* what the firmware has */
+};
+
+struct cs40l26_effect {
+	u32 trigger;			/* mailbox command, 0 if the slot is free */
+	u16 magnitude;			/* 0xffff is full scale */
+	u16 length;			/* ms, 0: until stopped */
+	u16 delay;			/* ms */
+	struct ff_envelope envelope;
 };
 
 struct cs40l26 {
@@ -161,13 +205,23 @@ struct cs40l26 {
 	struct input_dev *input;
 	struct cs_dsp dsp;
 	struct cs_dsp_wseq wseqs[CS40L26_NUM_WSEQS];
-	struct mutex lock;		/* serializes mailbox and buzz writes */
-	struct work_struct play_work;
-	spinlock_t level_lock;		/* protects level */
-	unsigned int level;		/* requested buzz level, 0 = stop */
-	bool stop_needed;		/* protected by lock */
-	bool suspended;			/* protected by level_lock */
-	bool dead;			/* protected by level_lock */
+	struct delayed_work play_work;
+
+	struct mutex lock;		/* the DSP and the fields below */
+	struct cs40l26_effect effects[CS40L26_MAX_EFFECTS];
+	struct cs40l26_ctl ctls[CS40L26_NUM_PLAY_CTLS];
+	ktime_t started;		/* the effect that is playing */
+	ktime_t busy_until;		/* the firmware has ended it by then */
+	bool stop_needed;
+
+	spinlock_t play_lock;		/* requests: the fields below */
+	int play_id;			/* effect to play, -1 to stop */
+	unsigned int play_count;	/* rounds left, with this one */
+	bool play_start;		/* from its beginning */
+	bool suspended;
+	bool dead;
+
+	u16 gain;			/* 0xffff is full scale */
 	u32 devid;
 	u32 revid;
 	u32 bst_ipk_ua;
@@ -225,7 +279,7 @@ static int cs40l26_mbox_write(struct cs40l26 *cs40l26, u32 cmd)
 	}
 
 	ret = regmap_read_poll_timeout(cs40l26->regmap, CS40L26_VIRTUAL1_MBOX_1,
-				       val, !val, CS40L26_POLL_US,
+				       val, !val, CS40L26_MBOX_ACK_POLL_US,
 				       CS40L26_POLL_US * CS40L26_MBOX_TRIES);
 	if (ret)
 		dev_err(cs40l26->dev, "Mailbox %#010x not acknowledged (%#x)\n",
@@ -508,7 +562,7 @@ static int cs40l26_dsp_post_run(struct cs_dsp *dsp)
 	struct cs40l26 *cs40l26 = container_of(dsp, struct cs40l26, dsp);
 	struct regmap *regmap = cs40l26->regmap;
 	u32 reg, val;
-	int ret;
+	int i, ret;
 
 	ret = regmap_set_bits(regmap, CS40L26_PWRMGT_CTL, CS40L26_MEM_RDY);
 	if (ret)
@@ -580,6 +634,28 @@ static int cs40l26_dsp_post_run(struct cs_dsp *dsp)
 	if (ret)
 		return ret;
 
+	/*
+	 * The actuator only moves near its resonance, so the buzz has a fixed
+	 * frequency. Its level is fixed too: the firmware reads it only at the
+	 * start, while SOURCE_ATTENUATION works at any time.
+	 */
+	val = clamp(cs40l26->f0_hz ?: 145, CS40L26_BUZZ_FREQ_MIN, CS40L26_BUZZ_FREQ_MAX);
+	ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_FREQ", CS40L26_BUZZGEN_ALGO, val);
+	if (ret)
+		return ret;
+	ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_LEVEL", CS40L26_BUZZGEN_ALGO,
+				CS40L26_BUZZ_LEVEL_MAX);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < CS40L26_NUM_PLAY_CTLS; i++) {
+		ret = cs40l26_ctl_reg(cs40l26, cs40l26_play_ctls[i].name,
+				      cs40l26_play_ctls[i].alg, &cs40l26->ctls[i].reg);
+		if (ret)
+			return ret;
+		cs40l26->ctls[i].val = CS40L26_CTL_UNKNOWN;
+	}
+
 	/* The board's LRA: resonance (Q10.14 Hz) and DC resistance (Q?.15 ohm) */
 	if (cs40l26->f0_hz) {
 		ret = cs40l26_ctl_write(cs40l26, "F0_OTP_STORED", CS40L26_VIBEGEN_ALGO,
@@ -645,32 +721,49 @@ out:
 	return ret;
 }
 
-static int cs40l26_buzz(struct cs40l26 *cs40l26, unsigned int level)
+/* Write a control unless the firmware already has the value */
+static int cs40l26_play_ctl_write(struct cs40l26 *cs40l26, enum cs40l26_play_ctl id, u32 val)
 {
-	struct cs_dsp *dsp = &cs40l26->dsp;
-	unsigned int freq, duration;
+	struct cs40l26_ctl *ctl = &cs40l26->ctls[id];
 	int ret;
 
-	freq = clamp(cs40l26->f0_hz ?: 145, CS40L26_BUZZ_FREQ_MIN, CS40L26_BUZZ_FREQ_MAX);
-	duration = DIV_ROUND_UP(max(READ_ONCE(max_buzz_ms), 1U),
-				CS40L26_BUZZ_DURATION_UNIT_MS);
+	if (ctl->val == val)
+		return 0;
 
-	mutex_lock(&dsp->pwr_lock);
-	ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_FREQ",
-				CS40L26_BUZZGEN_ALGO, freq);
-	if (!ret)
-		ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_LEVEL",
-					CS40L26_BUZZGEN_ALGO, level);
-	if (!ret)
-		ret = cs40l26_ctl_write(cs40l26, "BUZZ_EFFECTS2_BUZZ_DURATION",
-					CS40L26_BUZZGEN_ALGO, duration);
-	mutex_unlock(&dsp->pwr_lock);
-	if (ret)
-		return ret;
+	ret = regmap_write(cs40l26->regmap, ctl->reg, val);
+	ctl->val = ret ? CS40L26_CTL_UNKNOWN : val;
 
-	/* A timeout can mean that playback started but its ACK was lost. */
-	cs40l26->stop_needed = true;
-	return cs40l26_mbox_write(cs40l26, CS40L26_BUZZGEN_INDEX);
+	return ret;
+}
+
+/* How long one round of the effect lasts, in ms */
+static unsigned int cs40l26_play_length(const struct cs40l26_effect *effect)
+{
+	unsigned int max_ms = max(READ_ONCE(max_buzz_ms), 1U);
+
+	return effect->length ? min(effect->length, max_ms) : max_ms;
+}
+
+/* Everything is below 1 << 16, so the sum fits */
+static u32 cs40l26_ramp(u32 from, u32 to, u32 pos, u32 len)
+{
+	return (from * (len - pos) + to * pos) / len;
+}
+
+/* Envelope levels go up to 0x7fff */
+static u32 cs40l26_envelope(const struct cs40l26_effect *effect, unsigned int elapsed,
+			    unsigned int left)
+{
+	const struct ff_envelope *env = &effect->envelope;
+
+	if (elapsed < env->attack_length)
+		return cs40l26_ramp(min(env->attack_level, 0x7fff) * 2, effect->magnitude,
+				    elapsed, env->attack_length);
+	if (left < env->fade_length)
+		return cs40l26_ramp(min(env->fade_level, 0x7fff) * 2, effect->magnitude,
+				    left, env->fade_length);
+
+	return effect->magnitude;
 }
 
 static int cs40l26_stop_locked(struct cs40l26 *cs40l26)
@@ -680,66 +773,209 @@ static int cs40l26_stop_locked(struct cs40l26 *cs40l26)
 	if (!cs40l26->stop_needed)
 		return 0;
 
-	ret = cs40l26_mbox_write(cs40l26, CS40L26_MBOX_STOP_PLAYBACK);
-	if (!ret)
-		cs40l26->stop_needed = false;
+	if (ktime_before(ktime_get(), cs40l26->busy_until)) {
+		ret = cs40l26_mbox_write(cs40l26, CS40L26_MBOX_STOP_PLAYBACK);
+		if (ret)
+			return ret;
+	}
+	cs40l26->stop_needed = false;
 
-	return ret;
+	return 0;
+}
+
+/* The level of the effect with the device's gain, as an attenuation */
+static int cs40l26_set_level(struct cs40l26 *cs40l26, u32 magnitude)
+{
+	u32 level = magnitude * READ_ONCE(cs40l26->gain) / U16_MAX;
+	u32 atten = CS40L26_ATTEN_MUTE;
+
+	if (level)
+		atten = ((u64)(intlog10(U16_MAX) - intlog10(level)) *
+			 CS40L26_ATTEN_PER_DECADE) >> 24;
+
+	return cs40l26_play_ctl_write(cs40l26, CS40L26_CTL_ATTENUATION, atten);
+}
+
+static int cs40l26_start(struct cs40l26 *cs40l26, const struct cs40l26_effect *effect,
+			 unsigned int length)
+{
+	u32 magnitude = cs40l26_envelope(effect, 0, length);
+	int ret;
+
+	ret = cs40l26_set_level(cs40l26, magnitude);
+	if (!ret)
+		ret = cs40l26_play_ctl_write(cs40l26, CS40L26_CTL_BUZZ_DURATION,
+					     DIV_ROUND_UP(length, CS40L26_BUZZ_DURATION_UNIT_MS));
+	if (ret)
+		return ret;
+
+	/* A timeout can mean that playback started but its ACK was lost. */
+	cs40l26->stop_needed = true;
+	cs40l26->busy_until = ktime_add_ms(ktime_get(), length + CS40L26_PLAY_MARGIN_MS);
+
+	return cs40l26_mbox_write(cs40l26, effect->trigger);
+}
+
+/* Time until the envelope changes the level again in ms, 0 if it does not */
+static unsigned int cs40l26_next_step(const struct cs40l26_effect *effect, unsigned int elapsed,
+				      unsigned int left)
+{
+	const struct ff_envelope *env = &effect->envelope;
+
+	if (elapsed < env->attack_length || left <= env->fade_length)
+		return CS40L26_ENVELOPE_STEP_MS;
+
+	return env->fade_length ? left - env->fade_length : 0;
 }
 
 static void cs40l26_play_work(struct work_struct *work)
 {
-	struct cs40l26 *cs40l26 = container_of(work, struct cs40l26, play_work);
-	unsigned int level;
+	struct cs40l26 *cs40l26 = container_of(to_delayed_work(work), struct cs40l26, play_work);
+	unsigned int count, elapsed, length, next;
+	struct cs40l26_effect *effect;
+	bool start;
+	int id, ret;
 
-	spin_lock_irq(&cs40l26->level_lock);
-	level = cs40l26->level;
-	spin_unlock_irq(&cs40l26->level_lock);
+	guard(mutex)(&cs40l26->lock);
 
-	mutex_lock(&cs40l26->lock);
-	if (level) {
-		dev_dbg(cs40l26->dev, "buzz level %u\n", level);
-		if (cs40l26_buzz(cs40l26, level))
-			dev_warn_ratelimited(cs40l26->dev, "failed to start playback\n");
-	} else if (cs40l26->stop_needed) {
-		dev_dbg(cs40l26->dev, "stop\n");
+	spin_lock_irq(&cs40l26->play_lock);
+	id = cs40l26->play_id;
+	count = cs40l26->play_count;
+	start = cs40l26->play_start;
+	cs40l26->play_start = false;
+	spin_unlock_irq(&cs40l26->play_lock);
+
+	if (id < 0) {
 		if (cs40l26_stop_locked(cs40l26))
 			dev_warn_ratelimited(cs40l26->dev, "failed to stop playback\n");
+		return;
 	}
-	mutex_unlock(&cs40l26->lock);
+
+	effect = &cs40l26->effects[id];
+	if (!effect->trigger)
+		return;
+
+	if (start)
+		cs40l26->started = ktime_get();
+	elapsed = start ? 0 : ktime_ms_delta(ktime_get(), cs40l26->started);
+	length = cs40l26_play_length(effect);
+
+	if (elapsed >= length) {
+		if (count < 2)
+			return;
+
+		spin_lock_irq(&cs40l26->play_lock);
+		if (cs40l26->play_id == id && !cs40l26->play_start) {
+			cs40l26->play_count--;
+			cs40l26->play_start = true;
+		}
+		spin_unlock_irq(&cs40l26->play_lock);
+		next = effect->delay;
+	} else {
+		if (start)
+			ret = cs40l26_start(cs40l26, effect, length);
+		else
+			ret = cs40l26_set_level(cs40l26, cs40l26_envelope(effect, elapsed,
+									  length - elapsed));
+		if (ret) {
+			dev_warn_ratelimited(cs40l26->dev, "failed to play an effect\n");
+			return;
+		}
+
+		next = cs40l26_next_step(effect, elapsed, length - elapsed);
+		if (!next && count < 2)
+			return;
+		if (!next || next > length - elapsed)
+			next = length - elapsed;
+	}
+
+	/* Does nothing if a new request has queued the work in the meantime */
+	queue_delayed_work(system_highpri_wq, &cs40l26->play_work, msecs_to_jiffies(next));
 }
 
-/* ff-memless callback, atomic context */
-static int cs40l26_play_effect(struct input_dev *dev, void *data,
-			       struct ff_effect *effect)
+/* Atomic context, under the input device's event_lock */
+static int cs40l26_playback(struct input_dev *input, int id, int count)
 {
-	struct cs40l26 *cs40l26 = input_get_drvdata(dev);
-	unsigned int level = 0;
-	unsigned long flags;
+	struct cs40l26 *cs40l26 = input_get_drvdata(input);
+	unsigned int delay = 0;
 
-	if (effect->type == FF_RUMBLE)
-		level = max(effect->u.rumble.strong_magnitude,
-			    effect->u.rumble.weak_magnitude) >> 8;
+	guard(spinlock_irqsave)(&cs40l26->play_lock);
 
-	spin_lock_irqsave(&cs40l26->level_lock, flags);
-	if (cs40l26->suspended || cs40l26->dead) {
-		int ret = cs40l26->dead ? -ENODEV : -EBUSY;
+	if (cs40l26->dead)
+		return -ENODEV;
+	if (cs40l26->suspended)
+		return -EBUSY;
 
-		spin_unlock_irqrestore(&cs40l26->level_lock, flags);
-		return ret;
+	if (count > 0) {
+		cs40l26->play_id = id;
+		cs40l26->play_count = count;
+		cs40l26->play_start = true;
+		delay = input->ff->effects[id].replay.delay;
+	} else if (cs40l26->play_id == id) {
+		cs40l26->play_id = -1;
+	} else {
+		/* Another effect has taken its place */
+		return 0;
 	}
-	cs40l26->level = min(level, CS40L26_BUZZ_LEVEL_MAX);
-	schedule_work(&cs40l26->play_work);
-	spin_unlock_irqrestore(&cs40l26->level_lock, flags);
+	mod_delayed_work(system_highpri_wq, &cs40l26->play_work, msecs_to_jiffies(delay));
 
 	return 0;
+}
+
+static int cs40l26_upload(struct input_dev *input, struct ff_effect *effect,
+			  struct ff_effect *old)
+{
+	struct cs40l26 *cs40l26 = input_get_drvdata(input);
+	struct cs40l26_effect new = {
+		.trigger = CS40L26_BUZZGEN_INDEX,
+		.length = effect->replay.length,
+		.delay = effect->replay.delay,
+	};
+
+	switch (effect->type) {
+	case FF_RUMBLE:
+		new.magnitude = max(effect->u.rumble.strong_magnitude,
+				    effect->u.rumble.weak_magnitude);
+		break;
+	case FF_PERIODIC:
+		if (effect->u.periodic.waveform != FF_SINE)
+			return -EINVAL;
+		new.magnitude = min(abs(effect->u.periodic.magnitude), 0x7fff) * 2;
+		new.envelope = effect->u.periodic.envelope;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	guard(mutex)(&cs40l26->lock);
+	cs40l26->effects[effect->id] = new;
+
+	return 0;
+}
+
+/* The core has stopped the effect */
+static int cs40l26_erase(struct input_dev *input, int id)
+{
+	struct cs40l26 *cs40l26 = input_get_drvdata(input);
+
+	guard(mutex)(&cs40l26->lock);
+	cs40l26->effects[id].trigger = 0;
+
+	return 0;
+}
+
+static void cs40l26_set_gain(struct input_dev *input, u16 gain)
+{
+	struct cs40l26 *cs40l26 = input_get_drvdata(input);
+
+	WRITE_ONCE(cs40l26->gain, gain);
 }
 
 static int cs40l26_quiesce(struct cs40l26 *cs40l26)
 {
 	int ret;
 
-	cancel_work_sync(&cs40l26->play_work);
+	cancel_delayed_work_sync(&cs40l26->play_work);
 	mutex_lock(&cs40l26->lock);
 	ret = cs40l26_stop_locked(cs40l26);
 	mutex_unlock(&cs40l26->lock);
@@ -759,9 +995,9 @@ static int cs40l26_resume(struct device *dev)
 {
 	struct cs40l26 *cs40l26 = dev_get_drvdata(dev);
 
-	spin_lock_irq(&cs40l26->level_lock);
+	spin_lock_irq(&cs40l26->play_lock);
 	cs40l26->suspended = false;
-	spin_unlock_irq(&cs40l26->level_lock);
+	spin_unlock_irq(&cs40l26->play_lock);
 
 	return 0;
 }
@@ -772,10 +1008,10 @@ static int cs40l26_suspend(struct device *dev)
 	int ret;
 
 	/* Close the submission window before draining work on the I2C bus. */
-	spin_lock_irq(&cs40l26->level_lock);
+	spin_lock_irq(&cs40l26->play_lock);
 	cs40l26->suspended = true;
-	cs40l26->level = 0;
-	spin_unlock_irq(&cs40l26->level_lock);
+	cs40l26->play_id = -1;
+	spin_unlock_irq(&cs40l26->play_lock);
 
 	ret = cs40l26_quiesce(cs40l26);
 	if (ret) {
@@ -791,9 +1027,9 @@ static int cs40l26_suspend(struct device *dev)
 		cs40l26->stop_needed = false;
 		mutex_unlock(&cs40l26->lock);
 
-		spin_lock_irq(&cs40l26->level_lock);
+		spin_lock_irq(&cs40l26->play_lock);
 		cs40l26->dead = true;
-		spin_unlock_irq(&cs40l26->level_lock);
+		spin_unlock_irq(&cs40l26->play_lock);
 
 		dev_err(cs40l26->dev,
 			"playback could not be stopped (%d), holding the part in reset until rebind\n",
@@ -821,10 +1057,18 @@ static int cs40l26_input_init(struct cs40l26 *cs40l26)
 	input->close = cs40l26_close;
 	input_set_drvdata(input, cs40l26);
 	input_set_capability(input, EV_FF, FF_RUMBLE);
+	input_set_capability(input, EV_FF, FF_PERIODIC);
+	input_set_capability(input, EV_FF, FF_SINE);
+	input_set_capability(input, EV_FF, FF_GAIN);
 
-	ret = input_ff_create_memless(input, NULL, cs40l26_play_effect);
+	ret = input_ff_create(input, CS40L26_MAX_EFFECTS);
 	if (ret)
 		return ret;
+
+	input->ff->upload = cs40l26_upload;
+	input->ff->erase = cs40l26_erase;
+	input->ff->playback = cs40l26_playback;
+	input->ff->set_gain = cs40l26_set_gain;
 
 	cs40l26->input = input;
 
@@ -835,7 +1079,7 @@ static void cs40l26_teardown(void *data)
 {
 	struct cs40l26 *cs40l26 = data;
 
-	cancel_work_sync(&cs40l26->play_work);
+	cancel_delayed_work_sync(&cs40l26->play_work);
 	/* A part held in reset after a failed STOP has no core to stop */
 	if (cs40l26->dsp.running && !cs40l26->dead)
 		cs_dsp_stop(&cs40l26->dsp);
@@ -901,8 +1145,10 @@ static int cs40l26_probe(struct i2c_client *client)
 
 	cs40l26->dev = dev;
 	mutex_init(&cs40l26->lock);
-	spin_lock_init(&cs40l26->level_lock);
-	INIT_WORK(&cs40l26->play_work, cs40l26_play_work);
+	spin_lock_init(&cs40l26->play_lock);
+	INIT_DELAYED_WORK(&cs40l26->play_work, cs40l26_play_work);
+	cs40l26->play_id = -1;
+	cs40l26->gain = U16_MAX;
 	i2c_set_clientdata(client, cs40l26);
 
 	cs40l26->regmap = devm_regmap_init_i2c(client, &cs40l26_regmap);
