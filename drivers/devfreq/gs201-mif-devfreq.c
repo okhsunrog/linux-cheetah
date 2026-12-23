@@ -15,8 +15,16 @@
  * display frame while mostly idle, keep the MIF at 2028 MHz most of the
  * time.
  *
+ * A busy CPU does not always need the memory: most of the time it works from
+ * its caches. So its performance counters lower the request to the rate at
+ * which it would lose no more than max_slowdown. The vendor's kernel counts
+ * cache misses for that. Misses alone do not tell a CPU that waits for each of
+ * them from one whose prefetcher has them on the way, so this driver counts the
+ * cycles spent waiting for data and for instructions, and takes the part of
+ * them that the misses of the last cache stand for.
+ *
  * The first touch is served before any of them is busy, at a MIF rate where
- * a cache miss takes 1200 ns instead of 180. So a touch raises the rate too,
+ * a cache miss takes 1200 ns instead of 250. So a touch raises the rate too,
  * and wakes the GPU, which the first frame needs.
  *
  * The INT domain, the bus of the peripherals, has to go up with the MIF:
@@ -30,6 +38,7 @@
 
 #include <linux/array_size.h>
 #include <linux/clk.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpufreq.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq-governor.h>
@@ -39,8 +48,10 @@
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/perf_event.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -63,13 +74,41 @@
  */
 #define GS201_MIF_INT_MIN_KHZ		200000U
 
-static unsigned int touch_khz = 2028000;
+static unsigned int touch_khz = 1352000;
 module_param(touch_khz, uint, 0644);
-MODULE_PARM_DESC(touch_khz, "MIF rate a touch asks for, 0 for none (default: 2028000)");
+MODULE_PARM_DESC(touch_khz, "MIF rate a touch asks for, 0 for none (default: 1352000)");
 
 static unsigned int touch_ms = 500;
 module_param(touch_ms, uint, 0644);
 MODULE_PARM_DESC(touch_ms, "How long a touch asks for it (default: 500)");
+
+static unsigned int max_slowdown = 10;
+module_param(max_slowdown, uint, 0644);
+MODULE_PARM_DESC(max_slowdown, "How much slower than with the fastest memory a CPU may get, %, 0 to go by its load alone (default: 10)");
+
+/* What is counted on each CPU. */
+enum gs201_mif_count {
+	GS201_MIF_CYCLES,
+	GS201_MIF_NO_DATA,	/* cycles without progress, waiting for data */
+	GS201_MIF_NO_CODE,	/* and for instructions */
+	GS201_MIF_L2_REFILL,
+	GS201_MIF_L3_REFILL,
+	GS201_MIF_NR_COUNTS,
+};
+
+/**
+ * struct gs201_mif_counter - one performance counter of a CPU
+ * @event:	perf event, NULL if the CPU is offline or has no counters
+ * @count:	its value at the last reading
+ * @enabled:	the time it was wanted until then
+ * @running:	the part of it in which it counted: others use the PMU as well
+ */
+struct gs201_mif_counter {
+	struct perf_event *event;
+	u64 count;
+	u64 enabled;
+	u64 running;
+};
 
 /**
  * struct gs201_mif_vote - one row of a "from this rate up" table
@@ -85,12 +124,16 @@ struct gs201_mif_vote {
  * struct gs201_mif_cluster - a CPU cluster and its MIF table
  * @first_cpu:	first CPU of the cluster
  * @nr_cpus:	number of CPUs in the cluster
+ * @no_data:	PMU event for the cycles spent waiting for data
+ * @no_code:	PMU event for the cycles spent waiting for instructions
  * @votes:	MIF needed for each cluster frequency, ascending
  * @nr_votes:	number of rows in @votes
  */
 struct gs201_mif_cluster {
 	unsigned int first_cpu;
 	unsigned int nr_cpus;
+	unsigned int no_data;
+	unsigned int no_code;
 	const struct gs201_mif_vote *votes;
 	unsigned int nr_votes;
 };
@@ -118,10 +161,34 @@ static const struct gs201_mif_vote gs201_cl2_votes[] = {
 	{ 1826001, 2288000 }, { 2048001, 2730000 }, { 2252001, 3172000 },
 };
 
+/* Cortex-A55: waiting for a cache miss of a load, of an instruction fetch. */
+#define GS201_PMU_A55_STALL_LD_CACHE	0xe9
+#define GS201_PMU_A55_STALL_FE_CACHE	0xe1
+/* A78 and X1. The second counts mispredicted branches too. */
+#define GS201_PMU_STALL_BACKEND_MEM	0x4005
+#define GS201_PMU_STALL_FRONTEND	0x23
+/* Refills of the CPU's own L2 and of the L3 the clusters share. */
+#define GS201_PMU_L2D_CACHE_REFILL	0x17
+#define GS201_PMU_L3D_CACHE_REFILL	0x2a
+
 static const struct gs201_mif_cluster gs201_clusters[] = {
-	{ 0, 4, gs201_cl0_votes, ARRAY_SIZE(gs201_cl0_votes) },
-	{ 4, 2, gs201_cl1_votes, ARRAY_SIZE(gs201_cl1_votes) },
-	{ 6, 2, gs201_cl2_votes, ARRAY_SIZE(gs201_cl2_votes) },
+	{ 0, 4, GS201_PMU_A55_STALL_LD_CACHE, GS201_PMU_A55_STALL_FE_CACHE,
+	  gs201_cl0_votes, ARRAY_SIZE(gs201_cl0_votes) },
+	{ 4, 2, GS201_PMU_STALL_BACKEND_MEM, GS201_PMU_STALL_FRONTEND,
+	  gs201_cl1_votes, ARRAY_SIZE(gs201_cl1_votes) },
+	{ 6, 2, GS201_PMU_STALL_BACKEND_MEM, GS201_PMU_STALL_FRONTEND,
+	  gs201_cl2_votes, ARRAY_SIZE(gs201_cl2_votes) },
+};
+
+/* Latency of a load that misses all caches, measured on a big core. */
+static const struct gs201_mif_latency {
+	unsigned int mif_khz;
+	unsigned int ns;
+} gs201_mif_latencies[] = {
+	{  421000, 1182 }, {  546000, 715 }, {  676000, 556 }, {  845000, 406 },
+	{ 1014000,  315 }, { 1352000, 250 }, { 1539000, 228 }, { 1716000, 210 },
+	{ 2028000,  188 }, { 2288000, 172 }, { 2535000, 159 }, { 2730000, 142 },
+	{ 3172000,  133 },
 };
 
 /*
@@ -159,6 +226,11 @@ struct gs201_mif {
 	u64 *prev_idle;
 	u64 *prev_wall;
 
+	struct gs201_mif_counter (*counters)[GS201_MIF_NR_COUNTS];
+	struct mutex counters_lock;		/* against CPU hotplug */
+	struct hlist_node cpuhp_node;
+	int cpuhp_state;
+
 	struct input_handler touch;
 	struct workqueue_struct *wq;
 	struct work_struct touch_work;
@@ -179,29 +251,112 @@ static unsigned int gs201_mif_vote(const struct gs201_mif_vote *v,
 	return mif;
 }
 
-/* Busy share of the busiest CPU of @c since the last call, in %. */
-static unsigned int gs201_mif_cluster_busy(struct gs201_mif *mif,
-					   const struct gs201_mif_cluster *c)
+/* Busy share of @cpu since the last call, in %. */
+static unsigned int gs201_mif_cpu_busy(struct gs201_mif *mif, unsigned int cpu)
 {
-	unsigned int cpu, busy = 0;
+	u64 wall, idle, dw, di;
+
+	idle = get_cpu_idle_time(cpu, &wall, 0);
+	dw = wall - mif->prev_wall[cpu];
+	di = idle - mif->prev_idle[cpu];
+
+	mif->prev_wall[cpu] = wall;
+	mif->prev_idle[cpu] = idle;
+
+	return dw && di < dw ? div64_u64(100 * (dw - di), dw) : 0;
+}
+
+/* What @c counted since the last call, or would have, had it counted all the time. */
+static u64 gs201_mif_count(struct gs201_mif_counter *c)
+{
+	u64 enabled, running, count, d;
+
+	count = perf_event_read_value(c->event, &enabled, &running);
+	d = count - c->count;
+	if (running - c->running < enabled - c->enabled)
+		d = running == c->running ? 0 :
+		    mul_u64_u64_div_u64(d, enabled - c->enabled, running - c->running);
+
+	c->count = count;
+	c->enabled = enabled;
+	c->running = running;
+
+	return d;
+}
+
+/*
+ * The share of its cycles @cpu has spent waiting for the memory since the last
+ * call, in 1/1000. Negative if that is not known. After a quiet time, in which
+ * nobody asked, the answer covers that time too; the next one does not.
+ */
+static int gs201_mif_cpu_waits(struct gs201_mif *mif, unsigned int cpu)
+{
+	u64 d[GS201_MIF_NR_COUNTS], waits;
+	int i;
+
+	guard(mutex)(&mif->counters_lock);
+
+	if (!mif->counters[cpu][0].event)
+		return -ENODEV;
+
+	for (i = 0; i < GS201_MIF_NR_COUNTS; i++)
+		d[i] = gs201_mif_count(&mif->counters[cpu][i]);
+	if (!d[GS201_MIF_CYCLES])
+		return -ENODATA;
+
+	waits = div64_u64(1000 * (d[GS201_MIF_NO_DATA] + d[GS201_MIF_NO_CODE]),
+			  d[GS201_MIF_CYCLES]);
+	/* The rest of the refills came from the L3, which has its own clock. */
+	if (d[GS201_MIF_L3_REFILL] < d[GS201_MIF_L2_REFILL])
+		waits = div64_u64(waits * d[GS201_MIF_L3_REFILL], d[GS201_MIF_L2_REFILL]);
+
+	return min(waits, 1000);
+}
+
+/*
+ * The lowest MIF rate at which a CPU that waits for the memory @waits/1000 of
+ * its cycles at @now_khz loses at most max_slowdown against the highest.
+ */
+static unsigned int gs201_mif_enough_khz(unsigned int waits, unsigned int now_khz)
+{
+	const struct gs201_mif_latency *l = gs201_mif_latencies;
+	unsigned int n = ARRAY_SIZE(gs201_mif_latencies), now_ns = l[0].ns, limit, i;
+
+	for (i = 0; i < n && l[i].mif_khz <= now_khz; i++)
+		now_ns = l[i].ns;
+
+	limit = 1000 - waits + waits * l[n - 1].ns / now_ns;
+	limit += limit * READ_ONCE(max_slowdown) / 100;
+	for (i = 0; i < n - 1; i++)
+		if (1000 - waits + waits * l[i].ns / now_ns <= limit)
+			break;
+
+	return l[i].mif_khz;
+}
+
+static unsigned int gs201_mif_cluster_khz(struct gs201_mif *mif,
+					  const struct gs201_mif_cluster *c,
+					  unsigned int now_khz)
+{
+	unsigned int cpu, most, khz = 0;
+
+	most = gs201_mif_vote(c->votes, c->nr_votes, cpufreq_quick_get(c->first_cpu));
 
 	for (cpu = c->first_cpu; cpu < c->first_cpu + c->nr_cpus; cpu++) {
-		u64 wall, idle, dw, di;
+		int waits = -ENODEV;
 
 		if (cpu >= nr_cpu_ids)
 			break;
-		idle = get_cpu_idle_time(cpu, &wall, 0);
-		dw = wall - mif->prev_wall[cpu];
-		di = idle - mif->prev_idle[cpu];
-
-		mif->prev_wall[cpu] = wall;
-		mif->prev_idle[cpu] = idle;
-		if (dw && di < dw)
-			busy = max_t(unsigned int, busy,
-				     div64_u64(100 * (dw - di), dw));
+		/* Only then: reading the counters wakes the CPU. */
+		if (gs201_mif_cpu_busy(mif, cpu) < GS201_MIF_BUSY_PCT)
+			continue;
+		if (READ_ONCE(max_slowdown))
+			waits = gs201_mif_cpu_waits(mif, cpu);
+		khz = max(khz, waits < 0 ? most :
+			  min(most, gs201_mif_enough_khz(waits, now_khz)));
 	}
 
-	return busy;
+	return khz;
 }
 
 static unsigned int gs201_mif_gpu_khz(struct gs201_mif *mif)
@@ -220,14 +375,9 @@ static int gs201_mif_get_target(struct devfreq *devfreq, unsigned long *freq)
 	unsigned long now = jiffies, want;
 	unsigned int khz = 0, i;
 
-	for (i = 0; i < ARRAY_SIZE(gs201_clusters); i++) {
-		const struct gs201_mif_cluster *c = &gs201_clusters[i];
-
-		if (gs201_mif_cluster_busy(mif, c) < GS201_MIF_BUSY_PCT)
-			continue;
-		khz = max(khz, gs201_mif_vote(c->votes, c->nr_votes,
-					      cpufreq_quick_get(c->first_cpu)));
-	}
+	for (i = 0; i < ARRAY_SIZE(gs201_clusters); i++)
+		khz = max(khz, gs201_mif_cluster_khz(mif, &gs201_clusters[i],
+						     devfreq->previous_freq / HZ_PER_KHZ));
 	khz = max(khz, gs201_mif_vote(gs201_gpu_votes,
 				      ARRAY_SIZE(gs201_gpu_votes),
 				      gs201_mif_gpu_khz(mif)));
@@ -368,6 +518,8 @@ static int gs201_mif_target(struct device *dev, unsigned long *freq,
 
 static struct devfreq_dev_profile gs201_mif_profile = {
 	.polling_ms = 50,
+	/* A deferrable one leaves a CPU that gets busy with slow memory for up to 0.4 s. */
+	.timer = DEVFREQ_TIMER_DELAYED,
 	.target = gs201_mif_target,
 };
 
@@ -497,6 +649,96 @@ static int gs201_mif_touch_start(struct device *dev, struct gs201_mif *mif)
 	return devm_add_action_or_reset(dev, gs201_mif_touch_stop, mif);
 }
 
+static void gs201_mif_put_events(struct gs201_mif *mif, unsigned int cpu)
+{
+	struct gs201_mif_counter *c = mif->counters[cpu];
+	int i;
+
+	for (i = 0; i < GS201_MIF_NR_COUNTS; i++) {
+		if (!IS_ERR_OR_NULL(c[i].event))
+			perf_event_release_kernel(c[i].event);
+		c[i] = (struct gs201_mif_counter){};
+	}
+}
+
+static int gs201_mif_cpu_offline(unsigned int cpu, struct hlist_node *node)
+{
+	struct gs201_mif *mif = hlist_entry(node, struct gs201_mif, cpuhp_node);
+
+	guard(mutex)(&mif->counters_lock);
+	gs201_mif_put_events(mif, cpu);
+
+	return 0;
+}
+
+/* Without counters (no PMU in the device tree) the CPU's load decides alone. */
+static int gs201_mif_cpu_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct gs201_mif *mif = hlist_entry(node, struct gs201_mif, cpuhp_node);
+	struct gs201_mif_counter *c = mif->counters[cpu];
+	u64 config[GS201_MIF_NR_COUNTS] = {
+		[GS201_MIF_CYCLES] = PERF_COUNT_HW_CPU_CYCLES,
+		[GS201_MIF_L2_REFILL] = GS201_PMU_L2D_CACHE_REFILL,
+		[GS201_MIF_L3_REFILL] = GS201_PMU_L3D_CACHE_REFILL,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(gs201_clusters); i++) {
+		if (cpu < gs201_clusters[i].first_cpu)
+			break;
+		config[GS201_MIF_NO_DATA] = gs201_clusters[i].no_data;
+		config[GS201_MIF_NO_CODE] = gs201_clusters[i].no_code;
+	}
+
+	guard(mutex)(&mif->counters_lock);
+	for (i = 0; i < GS201_MIF_NR_COUNTS; i++) {
+		struct perf_event_attr attr = {
+			.type = i == GS201_MIF_CYCLES ? PERF_TYPE_HARDWARE : PERF_TYPE_RAW,
+			.config = config[i],
+			.size = sizeof(attr),
+		};
+
+		c[i].event = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
+		if (IS_ERR(c[i].event)) {
+			pr_info_once("gs201-mif: no counters on CPU%u: %pe\n", cpu, c[i].event);
+			gs201_mif_put_events(mif, cpu);
+			break;
+		}
+	}
+
+	return 0;
+}
+
+static void gs201_mif_counters_stop(void *data)
+{
+	struct gs201_mif *mif = data;
+
+	cpuhp_state_remove_instance(mif->cpuhp_state, &mif->cpuhp_node);
+	cpuhp_remove_multi_state(mif->cpuhp_state);
+}
+
+static int gs201_mif_counters_start(struct device *dev, struct gs201_mif *mif)
+{
+	int ret;
+
+	mutex_init(&mif->counters_lock);
+	mif->counters = devm_kcalloc(dev, nr_cpu_ids, sizeof(*mif->counters), GFP_KERNEL);
+	if (!mif->counters)
+		return -ENOMEM;
+
+	mif->cpuhp_state = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "devfreq/gs201-mif:online",
+						   gs201_mif_cpu_online, gs201_mif_cpu_offline);
+	if (mif->cpuhp_state < 0)
+		return mif->cpuhp_state;
+
+	ret = cpuhp_state_add_instance(mif->cpuhp_state, &mif->cpuhp_node);
+	if (ret) {
+		cpuhp_remove_multi_state(mif->cpuhp_state);
+		return ret;
+	}
+	return devm_add_action_or_reset(dev, gs201_mif_counters_stop, mif);
+}
+
 static void gs201_mif_put_gpu(void *data)
 {
 	put_device(data);
@@ -587,6 +829,10 @@ static int gs201_mif_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, gs201_mif_restore, mif);
 	if (ret)
 		return ret;
+
+	ret = gs201_mif_counters_start(dev, mif);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to start the CPU counters\n");
 
 	ret = devm_devfreq_add_governor(dev, &gs201_mif_governor);
 	if (ret)
