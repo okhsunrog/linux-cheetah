@@ -26,6 +26,15 @@ config GOOGLE_GSA_TRUSTY
 	  only the mailbox command can be tried (aoc_cmd_mbox=1), which no
 	  Google kernel uses.
 
+config GOOGLE_GSA_GSC
+	bool "Titan M2 security chip as /dev/gsc0"
+	depends on GOOGLE_GSA
+	help
+	  Lets userspace use the Weaver application of the Titan M2 security
+	  chip, which keeps a value behind a key and makes wrong keys wait:
+	  a short PIN can then protect a disk encryption key. No other
+	  application of the chip can be reached, only its version read.
+
 config GS201_AOC_SYSMMU
 	tristate "gs201 AoC System MMU static windows"
 	help

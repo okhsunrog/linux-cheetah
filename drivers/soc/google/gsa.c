@@ -22,6 +22,11 @@
  * other S2MPU register is touched) for the duration of an image load, under
  * a GSA wakelock, which keeps the GSA core and its S2MPU powered.
  *
+ * The Titan M2 security chip (GSC) hangs off the GSA too: mailbox command 65
+ * runs a call of one of its applications, with the arguments and the reply in
+ * memory the GSA reaches by DMA. /dev/gsc0 passes the calls that keep a PIN
+ * (the Weaver application) and nothing else (CONFIG_GOOGLE_GSA_GSC).
+ *
  * debugfs, for bring-up:
  *
  *   sjtag_status  GSA_MB_CMD_SJTAG_GET_STATUS, which stock Android sends at
@@ -49,6 +54,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -58,6 +64,8 @@
 #include <linux/soc/google/gsa.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
+#include <uapi/linux/gsc.h>
 
 #if IS_ENABLED(CONFIG_GOOGLE_GSA_TRUSTY)
 #include <linux/trusty/trusty_ipc.h>
@@ -76,6 +84,7 @@
 #define GSA_MB_CMD_RSP			BIT(31)
 
 /* Commands (gsa_mbox.h, enum gsa_mbox_cmd) */
+#define GSA_MB_CMD_GSC_NOS_CALL		65
 #define GSA_MB_CMD_LOAD_AOC_FW_IMG	90
 #define GSA_MB_CMD_AOC_CMD		91
 #define GSA_MB_CMD_UNLOAD_AOC_FW_IMG	92
@@ -134,6 +143,15 @@ struct gsa_tz {
 };
 #endif
 
+#if IS_ENABLED(CONFIG_GOOGLE_GSA_GSC)
+struct gsa_gsc {
+	struct miscdevice misc;
+	struct mutex lock;		/* buf */
+	void *buf;
+	dma_addr_t dma;
+};
+#endif
+
 struct gsa {
 	struct device *dev;
 	void __iomem *base;
@@ -147,6 +165,9 @@ struct gsa {
 	bool wedged;
 #if IS_ENABLED(CONFIG_GOOGLE_GSA_TRUSTY)
 	struct gsa_tz tz;
+#endif
+#if IS_ENABLED(CONFIG_GOOGLE_GSA_GSC)
+	struct gsa_gsc gsc;
 #endif
 };
 
@@ -687,6 +708,149 @@ void gsa_put_device(struct device *gsa)
 }
 EXPORT_SYMBOL_GPL(gsa_put_device);
 
+#if IS_ENABLED(CONFIG_GOOGLE_GSA_GSC)
+/* The chip may take seconds, for instance to write its flash */
+#define GSC_CALL_TIMEOUT_MS		10000
+#define GSC_BUF_SIZE			SZ_4K
+
+/* Applications and methods (AOSP, external/nos/host/generic/nugget) */
+#define GSC_APP_NUGGET			0x00
+#define GSC_NUGGET_VERSION		0x0000
+#define GSC_NUGGET_LONG_VERSION		0x0007
+#define GSC_APP_WEAVER			0x03
+#define GSC_WEAVER_GET_TIMEOUT		5	/* the last of its methods */
+
+/*
+ * What userspace may ask of the chip: its firmware's version, and Weaver,
+ * which hands out a stored value for the right key and makes a wrong one
+ * wait. The chip has calls that reset it, update its firmware, lock the
+ * bootloader or erase the user's keys; there is no way to them from here.
+ */
+static bool gsa_gsc_allowed(u8 app, u16 method)
+{
+	switch (app) {
+	case GSC_APP_NUGGET:
+		return method == GSC_NUGGET_VERSION ||
+		       method == GSC_NUGGET_LONG_VERSION;
+	case GSC_APP_WEAVER:
+		return method <= GSC_WEAVER_GET_TIMEOUT;
+	default:
+		return false;
+	}
+}
+
+static int gsa_gsc_call(struct gsa *gsa, struct gsc_ioc_nos_call_req *call)
+{
+	struct gsa_gsc *gsc = &gsa->gsc;
+	u32 req[8], rsp[2] = { }, err = 0, ctrl0;
+	int ret;
+
+	req[0] = call->app_id;
+	req[1] = call->params;
+	req[2] = lower_32_bits(gsc->dma);
+	req[3] = upper_32_bits(gsc->dma);
+	req[4] = call->arg_len;
+	req[5] = lower_32_bits(gsc->dma);
+	req[6] = upper_32_bits(gsc->dma);
+	req[7] = call->reply_len;
+
+	mutex_lock(&gsa->wake_lock);
+	ret = gsa_wake_get(gsa);
+	if (ret)
+		goto out;
+	ctrl0 = gsa_s2mpu_open(gsa);
+	ret = gsa_cmd_timeout(gsa, GSA_MB_CMD_GSC_NOS_CALL, req,
+			      ARRAY_SIZE(req), rsp, ARRAY_SIZE(rsp), &err,
+			      GSC_CALL_TIMEOUT_MS);
+	gsa_s2mpu_restore(gsa, ctrl0);
+	gsa_wake_put(gsa);
+out:
+	mutex_unlock(&gsa->wake_lock);
+
+	if (ret < 0) {
+		dev_err(gsa->dev, "GSC call %#x/%#x failed: %d (gsa err %u)\n",
+			call->app_id, call->params, ret, err);
+		return ret;
+	}
+	if (ret < ARRAY_SIZE(rsp) || rsp[1] > call->reply_len)
+		return -EIO;
+
+	call->call_status = rsp[0];
+	call->reply_len = rsp[1];
+	return 0;
+}
+
+static long gsa_gsc_ioctl(struct file *file, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct gsa *gsa = container_of(file->private_data, struct gsa, gsc.misc);
+	struct gsc_ioc_nos_call_req __user *ureq = (void __user *)arg;
+	struct gsa_gsc *gsc = &gsa->gsc;
+	struct gsc_ioc_nos_call_req call;
+	long ret;
+
+	if (cmd != GSC_IOC_GSA_NOS_CALL)
+		return -ENOTTY;
+	if (copy_from_user(&call, ureq, sizeof(call)))
+		return -EFAULT;
+	if (call.reserved)
+		return -EINVAL;
+	if (call.arg_len > GSC_BUF_SIZE || call.reply_len > GSC_BUF_SIZE)
+		return -E2BIG;
+	if (!gsa_gsc_allowed(call.app_id, call.params))
+		return -EPERM;
+
+	mutex_lock(&gsc->lock);
+	ret = -EFAULT;
+	if (copy_from_user(gsc->buf, u64_to_user_ptr(call.buf), call.arg_len))
+		goto out;
+	ret = gsa_gsc_call(gsa, &call);
+	if (ret)
+		goto out;
+	if (copy_to_user(u64_to_user_ptr(call.buf), gsc->buf, call.reply_len) ||
+	    copy_to_user(ureq, &call, sizeof(call)))
+		ret = -EFAULT;
+out:
+	/* Keys and the values they open went through it */
+	memzero_explicit(gsc->buf, GSC_BUF_SIZE);
+	mutex_unlock(&gsc->lock);
+	return ret;
+}
+
+static const struct file_operations gsa_gsc_fops = {
+	.owner = THIS_MODULE,
+	.open = nonseekable_open,
+	.unlocked_ioctl = gsa_gsc_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static int gsa_gsc_init(struct gsa *gsa)
+{
+	struct gsa_gsc *gsc = &gsa->gsc;
+
+	mutex_init(&gsc->lock);
+	gsc->buf = dmam_alloc_coherent(gsa->dev, GSC_BUF_SIZE, &gsc->dma,
+				       GFP_KERNEL);
+	if (!gsc->buf)
+		return -ENOMEM;
+
+	gsc->misc.minor = MISC_DYNAMIC_MINOR;
+	gsc->misc.name = "gsc0";
+	gsc->misc.fops = &gsa_gsc_fops;
+	gsc->misc.parent = gsa->dev;
+	gsc->misc.mode = 0600;
+	return misc_register(&gsc->misc);
+}
+
+static void gsa_gsc_exit(struct gsa *gsa)
+{
+	misc_deregister(&gsa->gsc.misc);
+}
+#else
+static int gsa_gsc_init(struct gsa *gsa) { return 0; }
+static void gsa_gsc_exit(struct gsa *gsa) { }
+#endif
+
 static int gsa_sjtag_status_show(struct seq_file *s, void *unused)
 {
 	struct gsa *gsa = s->private;
@@ -819,6 +983,10 @@ static int gsa_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
 
+	ret = gsa_gsc_init(gsa);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to add gsc0\n");
+
 	gsa->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file("sjtag_status", 0400, gsa->debugfs, gsa,
 			    &gsa_sjtag_status_fops);
@@ -847,6 +1015,7 @@ static void gsa_remove(struct platform_device *pdev)
 	struct gsa *gsa = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(gsa->debugfs);
+	gsa_gsc_exit(gsa);
 #if IS_ENABLED(CONFIG_GOOGLE_GSA_TRUSTY)
 	mutex_lock(&gsa->tz.req_lock);
 	gsa_tz_close(&gsa->tz);
@@ -868,6 +1037,8 @@ static struct platform_driver gsa_driver = {
 	.driver = {
 		.name = "google-gsa",
 		.of_match_table = gsa_of_match,
+		/* An open gsc0 keeps the module, not the binding */
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(gsa_driver);
